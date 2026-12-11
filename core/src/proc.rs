@@ -16,6 +16,33 @@ unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(h: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn K32GetProcessMemoryInfo(h: *mut c_void, counters: *mut ProcessMemoryCounters, size: u32) -> i32;
+}
+
+/// PROCESS_MEMORY_COUNTERS_EX.
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota_peak_paged_pool: usize,
+    quota_paged_pool: usize,
+    quota_peak_non_paged_pool: usize,
+    quota_non_paged_pool: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+/// This process's memory in bytes: (private, working set), as Task Manager's "Commit size" and
+/// "Memory" columns show them.
+pub fn own_memory() -> Option<(u64, u64)> {
+    let mut c = ProcessMemoryCounters { cb: std::mem::size_of::<ProcessMemoryCounters>() as u32, ..Default::default() };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (ok != 0).then_some((c.private_usage as u64, c.working_set as u64))
 }
 
 const AF_INET: u32 = 2;

@@ -124,8 +124,17 @@ export class App {
     return sources;
   }
 
+  // Everything the DNS engine is built from, so an unrelated change (a web-filtering list, say)
+  // doesn't stall DNS with a rebuild that would produce the same engine.
+  dnsInputsKey() {
+    const s = this.settings.get();
+    const lists = this.filters.activeFilters().map((f) => [f.id, f.changedAt || f.lastUpdate || 0]);
+    return JSON.stringify([lists, s.filtering, s.parental, s.security, s.system.stopSecureDns]);
+  }
+
   rebuildEngine() {
     const started = Date.now();
+    this.engineKey = this.dnsInputsKey();
     this.engine = RuleEngine.build(this.buildSources());
     this.engineInfo = { builtAt: Date.now(), ms: Date.now() - started, rules: this.engine.count, invalid: this.engine.invalid };
     this.cache.clear();
@@ -134,7 +143,10 @@ export class App {
 
   scheduleRebuild() {
     clearTimeout(this.rebuildTimer);
-    this.rebuildTimer = setTimeout(() => this.rebuildEngine(), 300);
+    this.rebuildTimer = setTimeout(() => {
+      if (this.engine && this.dnsInputsKey() === this.engineKey) return;
+      this.rebuildEngine();
+    }, 300);
   }
 
   onSettingsChange(sections) {

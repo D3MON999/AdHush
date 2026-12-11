@@ -207,6 +207,8 @@ export class FilterManager extends EventEmitter {
       const meta = parseHeader(text);
       const changed = this.readText(f.id) !== text;
       fs.writeFileSync(this.file(f.id), text);
+      // changedAt moves only when the text really changed, so engines rebuild only then.
+      if (changed) f.changedAt = now;
       Object.assign(f, {
         rulesCount: ruleCount, lastUpdate: now, error: null,
         version: meta.version || null, title: meta.title || null, expiresHours: meta.expires ? parseExpiresHours(meta.expires) : null,

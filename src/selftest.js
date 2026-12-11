@@ -135,7 +135,12 @@ export async function runSelfTest(app) {
     if (!trusted && dnsState.guard) add('web', 'Web filtering', { status: 'fail', detail: "This PC's certificate isn't trusted, so secure sites may show errors.", fix: { href: '#/https', label: 'Open Web filtering' } });
     else if (!core.core) add('web', 'Web filtering', { status: 'fail', detail: core.lastError || 'The web filter is not running.' });
     else if (s.https.driver.enabled && !driver?.running) add('web', 'Web filtering', { status: 'fail', detail: driver?.error || 'The network driver is not running.' });
-    else add('web', 'Web filtering', { status: 'ok', detail: `Filtering inside ${s.https.driver.mode === 'all' ? 'all apps' : 'your browsers'}.` });
+    else {
+      const mem = core.core.memory?.privateMb;
+      const where = `Filtering inside ${s.https.driver.mode === 'all' ? 'all apps' : 'your browsers'}`;
+      if (mem && mem > core.memoryLimitMb * 0.75) add('web', 'Web filtering', { status: 'warn', detail: `${where}, but it is using ${mem} MB of memory, which is more than expected. AdHush restarts it on its own above ${core.memoryLimitMb} MB.` });
+      else add('web', 'Web filtering', { status: 'ok', detail: `${where}${mem ? ` (using ${mem} MB of memory)` : ''}.` });
+    }
   }
 
   const u = app.updateState();

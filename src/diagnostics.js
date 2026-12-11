@@ -103,6 +103,7 @@ Not included: the API token, the certificate private key, statistics and the que
     arch: os.arch(), uptimeHours: Math.round(os.uptime() / 360) / 10, memoryGb: Math.round(os.totalmem() / 1e8) / 10,
   }));
   add('status.json', json(app.status()));
+  if (app.core) add('webfilter.json', json({ running: !!app.core.child, lastError: app.core.lastError, memory: app.core.memory, memoryRestarts: app.core.memoryRestarts || 0 }));
   add('filters.json', json(app.filters.list().map(({ id, name, enabled, scope, rulesCount, lastUpdate, lastCheck, error }) => ({ id, name, enabled, scope, rulesCount, lastUpdate, lastCheck, error }))));
   add('userscripts.json', json(app.userscripts.list().map(({ id, name, version, enabled, type }) => ({ id, name, version, enabled, type }))));
   for (const f of ['settings.json', 'dns-state.json', 'dns-backup.json', 'windows-privacy.json']) {

@@ -129,6 +129,8 @@ pub struct Pkt {
     pub dst_port: u16,
     pub syn: bool,
     pub ack: bool,
+    /// FIN or RST: this side is closing the connection.
+    pub closing: bool,
 }
 
 pub fn parse(p: &[u8]) -> Option<Pkt> {
@@ -147,13 +149,13 @@ pub fn parse(p: &[u8]) -> Option<Pkt> {
     let ports = p.get(l4..l4 + 4)?;
     let src_port = u16::from_be_bytes([ports[0], ports[1]]);
     let dst_port = u16::from_be_bytes([ports[2], ports[3]]);
-    let (syn, ack) = if proto == PROTO_TCP {
+    let (syn, ack, closing) = if proto == PROTO_TCP {
         let flags = *p.get(l4 + 13)?;
-        (flags & 0x02 != 0, flags & 0x10 != 0)
+        (flags & 0x02 != 0, flags & 0x10 != 0, flags & 0x05 != 0)
     } else {
-        (false, false)
+        (false, false, false)
     };
-    Some(Pkt { v6, proto, l4, src_port, dst_port, syn, ack })
+    Some(Pkt { v6, proto, l4, src_port, dst_port, syn, ack, closing })
 }
 
 /// Swaps source and destination addresses and optionally replaces the ports.
@@ -183,8 +185,8 @@ pub struct Shared {
     exclude_pids: Vec<u32>,
     /// (protocol, local port) → (pid, seen)
     owners: Mutex<HashMap<(u8, u16), (u32, Instant)>>,
-    /// (ipv6, client port) → last activity, for connections being reflected to us
-    redirected: Mutex<HashMap<(bool, u16), Instant>>,
+    /// (ipv6, client port) → (last activity, closing), for connections being reflected to us
+    redirected: Mutex<HashMap<(bool, u16), (Instant, bool)>>,
     pub stats: DriverStats,
 }
 
@@ -216,13 +218,23 @@ impl Shared {
         self.redirected.lock().unwrap().contains_key(&(v6, client_port))
     }
 
+    /// Redirected connections that are still open (not yet closed by either side).
     pub fn active_connections(&self) -> usize {
-        self.redirected.lock().unwrap().len()
+        self.redirected.lock().unwrap().values().filter(|(_, closing)| !closing).count()
+    }
+
+    /// Notes a FIN/RST on a redirected connection; it is forgotten shortly after.
+    fn mark_closing(&self, v6: bool, client_port: u16) {
+        if let Some(e) = self.redirected.lock().unwrap().get_mut(&(v6, client_port)) {
+            *e = (Instant::now(), true);
+        }
     }
 
     fn cleanup(&self) {
         self.owners.lock().unwrap().retain(|_, (_, t)| t.elapsed() < Duration::from_secs(120));
-        self.redirected.lock().unwrap().retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        // Closed connections linger 30 s for their last ACKs and retransmissions; open but idle
+        // ones (long polls, websockets) are kept for 10 minutes.
+        self.redirected.lock().unwrap().retain(|_, (t, closing)| t.elapsed() < Duration::from_secs(if *closing { 30 } else { 600 }));
     }
 }
 
@@ -334,6 +346,9 @@ pub fn start(state: Arc<State>, https_port: u16, http_port: u16, exclude_pids: V
             if k.src_port == sh.https_port || k.src_port == sh.http_port {
                 // Reply from our listener → back to the application, as if from the server.
                 let orig = if k.src_port == sh.https_port { 443 } else { 80 };
+                if k.closing {
+                    sh.mark_closing(k.v6, k.dst_port);
+                }
                 reflect(pkt, &k, Some(orig), None);
                 addr.set_outbound(false);
                 checksums(pkt, &mut addr);
@@ -356,8 +371,9 @@ pub fn start(state: Arc<State>, https_port: u16, http_port: u16, exclude_pids: V
             let redirected = {
                 let mut r = sh.redirected.lock().unwrap();
                 match r.get_mut(&key) {
-                    Some(t) => {
+                    Some((t, closing)) => {
                         *t = Instant::now();
+                        *closing |= k.closing;
                         true
                     }
                     None => false,
@@ -380,7 +396,7 @@ pub fn start(state: Arc<State>, https_port: u16, http_port: u16, exclude_pids: V
 fn forward_new_connection(sh: &Shared, net: &Handle, pkt: &mut [u8], addr: &mut Address, k: &Pkt, redirect: bool) {
     let key = (k.v6, k.src_port);
     if redirect {
-        sh.redirected.lock().unwrap().insert(key, Instant::now());
+        sh.redirected.lock().unwrap().insert(key, (Instant::now(), false));
         sh.stats.redirected.fetch_add(1, Ordering::Relaxed);
         let port = if k.dst_port == 443 { sh.https_port } else { sh.http_port };
         reflect(pkt, k, None, Some(port));
@@ -445,7 +461,31 @@ mod tests {
     fn parse_tcp_syn() {
         let p = ipv4_tcp([192, 168, 1, 5], [93, 184, 216, 34], 50000, 443, 0x02);
         let k = parse(&p).unwrap();
-        assert_eq!((k.v6, k.proto, k.l4, k.src_port, k.dst_port, k.syn, k.ack), (false, 6, 20, 50000, 443, true, false));
+        assert_eq!((k.v6, k.proto, k.l4, k.src_port, k.dst_port, k.syn, k.ack, k.closing), (false, 6, 20, 50000, 443, true, false, false));
+        assert!(parse(&ipv4_tcp([1, 1, 1, 1], [2, 2, 2, 2], 50000, 443, 0x11)).unwrap().closing, "FIN+ACK");
+        assert!(parse(&ipv4_tcp([1, 1, 1, 1], [2, 2, 2, 2], 50000, 443, 0x04)).unwrap().closing, "RST");
+        assert!(!parse(&ipv4_tcp([1, 1, 1, 1], [2, 2, 2, 2], 50000, 443, 0x18)).unwrap().closing, "PSH+ACK");
+    }
+
+    #[test]
+    fn closed_connections_stop_counting() {
+        let sh = Shared {
+            https_port: 18443,
+            http_port: 18480,
+            exclude_pids: vec![],
+            owners: Mutex::new(HashMap::new()),
+            redirected: Mutex::new(HashMap::new()),
+            stats: DriverStats::default(),
+        };
+        sh.redirected.lock().unwrap().insert((false, 50000), (Instant::now(), false));
+        sh.redirected.lock().unwrap().insert((false, 50001), (Instant::now(), false));
+        assert_eq!(sh.active_connections(), 2);
+        sh.mark_closing(false, 50000);
+        assert_eq!(sh.active_connections(), 1);
+        assert!(sh.is_redirected(false, 50000), "still known while its last packets pass");
+        sh.redirected.lock().unwrap().get_mut(&(false, 50000)).unwrap().0 = Instant::now() - Duration::from_secs(31);
+        sh.cleanup();
+        assert!(!sh.is_redirected(false, 50000) && sh.is_redirected(false, 50001));
     }
 
     #[test]

@@ -15,13 +15,18 @@ export function configureLogger({ level = 'info', dir = null } = {}) {
   }
 }
 
+// A new log file starts with a UTF-8 byte order mark: without it, Notepad's older versions and
+// Windows PowerShell 5.1 read the file as ANSI and show "–" in list names as "â€“".
 function rotateIfNeeded() {
   try {
     if (fs.statSync(filePath).size > MAX_FILE_BYTES) {
       fs.renameSync(filePath, filePath + '.1');
+      fs.writeFileSync(filePath, '﻿');
     }
   } catch {
-    // file does not exist yet
+    try {
+      fs.writeFileSync(filePath, '﻿', { flag: 'wx' }); // file does not exist yet
+    } catch {}
   }
 }
 

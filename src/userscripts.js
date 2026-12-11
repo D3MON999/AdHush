@@ -242,7 +242,12 @@ export class UserscriptManager extends EventEmitter {
     return results;
   }
 
+  // For the UI: the first few site patterns and how many there are in total (a script can list
+  // tens of thousands, which would only bloat the page).
   list() {
-    return this.items.map(({ sections, ...rest }) => ({ ...rest, sections: sections?.length }));
+    return this.items.map(({ sections, matches, includes, ...rest }) => {
+      const patterns = [...(matches || []), ...(includes || [])];
+      return { ...rest, sections: sections?.length, matches: patterns.slice(0, 4), includes: [], siteCount: patterns.length };
+    });
   }
 }

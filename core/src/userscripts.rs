@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::{Map, Value};
 
 use crate::filter::url_host;
@@ -28,8 +28,8 @@ pub struct Script {
     version: String,
     namespace: String,
     description: String,
-    include: Vec<Regex>,
-    exclude: Vec<Regex>,
+    include: UrlMatcher,
+    exclude: UrlMatcher,
     run_at: String,
     noframes: bool,
     connects: Vec<String>,
@@ -50,40 +50,167 @@ fn escape_except_star(s: &str) -> String {
     s.split('*').map(regex::escape).collect::<Vec<_>>().join(".*")
 }
 
-/// Chrome-style match pattern (`*://*.example.com/path*`, `<all_urls>`) to a regex.
-pub fn match_pattern(p: &str) -> Option<Regex> {
+/// `*`-only glob match (no other special characters), used for match-pattern paths.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+/// One Chrome-style match pattern, kept as plain parts so thousands of them cost almost nothing.
+/// (They used to be one regex each: a script listing 20,000 sites then used hundreds of MB per
+/// worker thread for the regex engine's caches.)
+struct MatchRule {
+    http: bool,
+    https: bool,
+    file: bool,
+    subdomains: bool,
+    path: String,
+}
+
+impl MatchRule {
+    fn scheme_ok(&self, scheme: &str) -> bool {
+        match scheme {
+            "http" => self.http,
+            "https" => self.https,
+            "file" => self.file,
+            _ => false,
+        }
+    }
+}
+
+/// Parses a Chrome-style match pattern (`*://*.example.com/path*`, `<all_urls>`) into
+/// (host key, rule); a host key of `None` means any host.
+fn parse_match(p: &str) -> Option<(Option<String>, MatchRule)> {
     if p == "<all_urls>" {
-        return Regex::new(r"^(https?|file)://").ok();
+        return Some((None, MatchRule { http: true, https: true, file: true, subdomains: true, path: "*".into() }));
     }
     let (scheme, rest) = p.split_once("://")?;
+    let (http, https, file) = match scheme {
+        "*" => (true, true, false),
+        "http" => (true, false, false),
+        "https" => (false, true, false),
+        "file" => (false, false, true),
+        _ => return None,
+    };
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/*"),
     };
-    let scheme = match scheme {
-        "*" => "https?".to_string(),
-        "http" | "https" | "file" => scheme.to_string(),
-        _ => return None,
-    };
-    let host = if host == "*" {
-        "[^/]*".to_string()
-    } else if let Some(h) = host.strip_prefix("*.") {
-        format!(r"(?:[^/]*\.)?{}", regex::escape(h))
-    } else {
-        regex::escape(host)
-    };
-    Regex::new(&format!("^{scheme}://{host}(?::\\d+)?{}$", escape_except_star(path))).ok()
+    let host = host.to_ascii_lowercase();
+    let rule = |subdomains| MatchRule { http, https, file, subdomains, path: path.to_string() };
+    if host == "*" {
+        return Some((None, rule(true)));
+    }
+    if let Some(h) = host.strip_prefix("*.") {
+        return (!h.is_empty() && !h.contains('*')).then(|| (Some(h.to_string()), rule(true)));
+    }
+    (!host.contains('*')).then(|| (Some(host), rule(false)))
 }
 
-/// Greasemonkey @include/@exclude: glob with `*`, or `/regex/`.
-pub fn include_pattern(p: &str) -> Option<Regex> {
+/// Greasemonkey @include/@exclude (glob with `*` and `.tld`, or `/regex/`) as regex source.
+fn include_source(p: &str) -> String {
     if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
-        return Regex::new(&format!("(?i){}", &p[1..p.len() - 1])).ok();
+        return format!("(?i){}", &p[1..p.len() - 1]);
     }
     if p == "*" {
-        return Regex::new("^.*$").ok();
+        return "^.*$".into();
     }
-    Regex::new(&format!("(?i)^{}$", escape_except_star(p).replace(r"\.tld", r"\.[a-z.]{2,}"))).ok()
+    format!("(?i)^{}$", escape_except_star(p).replace(r"\.tld", r"\.[a-z.]{2,}"))
+}
+
+/// Splits a URL into (scheme, lowercase host without port, path with query).
+fn url_parts(url: &str) -> Option<(&str, String, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if authority.starts_with('[') {
+        authority.split_once(']').map_or(authority, |(h, _)| h).trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let path = &rest[end..];
+    Some((scheme, host.to_ascii_lowercase(), if path.is_empty() { "/" } else { path }))
+}
+
+/// A script's @match and @include patterns, matched without one regex per pattern: match
+/// patterns are looked up by host, and @include patterns share a single RegexSet.
+#[derive(Default)]
+pub struct UrlMatcher {
+    by_host: HashMap<String, Vec<MatchRule>>,
+    any_host: Vec<MatchRule>,
+    includes: Option<RegexSet>,
+    count: usize,
+}
+
+impl UrlMatcher {
+    pub fn new(matches: &[String], includes: &[String]) -> Self {
+        let mut m = UrlMatcher::default();
+        for p in matches {
+            match parse_match(p) {
+                Some((Some(host), rule)) => m.by_host.entry(host).or_default().push(rule),
+                Some((None, rule)) => m.any_host.push(rule),
+                None => continue,
+            }
+            m.count += 1;
+        }
+        // An invalid pattern would make the whole set fail, so keep only the ones that compile.
+        let sources: Vec<String> = includes.iter().map(|p| include_source(p)).filter(|s| Regex::new(s).is_ok()).collect();
+        m.count += sources.len();
+        if !sources.is_empty() {
+            m.includes = RegexSet::new(&sources).ok();
+        }
+        m
+    }
+
+    /// Number of usable patterns.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_match(&self, url: &str) -> bool {
+        if self.includes.as_ref().is_some_and(|set| set.is_match(url)) {
+            return true;
+        }
+        let Some((scheme, host, path)) = url_parts(url) else { return false };
+        let hit = |r: &MatchRule, exact: bool| r.scheme_ok(scheme) && (exact || r.subdomains) && glob_match(&r.path, path);
+        if self.any_host.iter().any(|r| hit(r, true)) {
+            return true;
+        }
+        // The host itself, then each parent domain (www.a.example.com → a.example.com → example.com → com).
+        let mut key = host.as_str();
+        let mut exact = true;
+        loop {
+            if self.by_host.get(key).is_some_and(|rules| rules.iter().any(|r| hit(r, exact))) {
+                return true;
+            }
+            match key.split_once('.') {
+                Some((_, parent)) if !parent.is_empty() => {
+                    key = parent;
+                    exact = false;
+                }
+                _ => return false,
+            }
+        }
+    }
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -136,10 +263,11 @@ impl UserScripts {
                 continue;
             }
             let read = |kind: &str| fs::read_to_string(dir.join(format!("{id}.{kind}"))).unwrap_or_default();
-            let mut include: Vec<Regex> = strs(&item["matches"]).iter().filter_map(|p| match_pattern(p)).collect();
-            include.extend(strs(&item["includes"]).iter().filter_map(|p| include_pattern(p)));
-            let mut exclude: Vec<Regex> = strs(&item["excludes"]).iter().filter_map(|p| include_pattern(p)).collect();
-            exclude.extend(strs(&item["excludeMatches"]).iter().filter_map(|p| match_pattern(p)));
+            let include = UrlMatcher::new(&strs(&item["matches"]), &strs(&item["includes"]));
+            if include.len() >= 5000 {
+                log::info!("userscript {} runs on {} site patterns", item["name"].as_str().unwrap_or(id), include.len());
+            }
+            let exclude = UrlMatcher::new(&strs(&item["excludeMatches"]), &strs(&item["excludes"]));
             let s = |k: &str| item[k].as_str().unwrap_or("").to_string();
             out.scripts.push(Script {
                 id: id.to_string(),
@@ -168,7 +296,7 @@ impl UserScripts {
     }
 
     fn script_matches(s: &Script, url: &str) -> bool {
-        s.include.iter().any(|r| r.is_match(url)) && !s.exclude.iter().any(|r| r.is_match(url))
+        s.include.is_match(url) && !s.exclude.is_match(url)
     }
 
     pub fn styles_for(&self, url: &str) -> Vec<String> {
@@ -287,12 +415,44 @@ mod tests {
 
     #[test]
     fn match_patterns() {
-        let r = match_pattern("*://*.example.com/*").unwrap();
-        assert!(r.is_match("https://www.example.com/a") && r.is_match("http://example.com/") && !r.is_match("https://evil.com/?example.com"));
-        let p = match_pattern("https://site.org/watch*").unwrap();
-        assert!(p.is_match("https://site.org/watch?v=1") && !p.is_match("https://site.org/home"));
-        assert!(include_pattern("http*://*.google.tld/*").unwrap().is_match("https://www.google.co.uk/search"));
-        assert!(include_pattern("/^https:\\/\\/a\\.com/").unwrap().is_match("https://a.com/x"));
+        let m = |p: &str| UrlMatcher::new(&[p.to_string()], &[]);
+        let i = |p: &str| UrlMatcher::new(&[], &[p.to_string()]);
+        let r = m("*://*.example.com/*");
+        assert!(r.is_match("https://www.example.com/a") && r.is_match("http://example.com/") && r.is_match("https://a.b.example.com:8443/x?y"));
+        assert!(!r.is_match("https://evil.com/?example.com") && !r.is_match("https://notexample.com/") && !r.is_match("ftp://example.com/"));
+        let p = m("https://site.org/watch*");
+        assert!(p.is_match("https://site.org/watch?v=1") && !p.is_match("https://site.org/home") && !p.is_match("http://site.org/watch"));
+        assert!(!p.is_match("https://www.site.org/watch"), "no subdomains without *.");
+        assert!(m("*://*/*").is_match("https://anything.net/") && m("<all_urls>").is_match("file:///C:/x.html"));
+        assert!(m("https://site.org").is_match("https://SITE.org/any/path"), "missing path means /*");
+        assert!(m("*://*.site.org/a/*/c").is_match("https://site.org/a/b/c") && !m("*://*.site.org/a/*/c").is_match("https://site.org/a/b/d"));
+        assert_eq!(m("bad pattern").len(), 0);
+        assert!(i("http*://*.google.tld/*").is_match("https://www.google.co.uk/search"));
+        assert!(i("/^https:\\/\\/a\\.com/").is_match("https://a.com/x"));
+        assert_eq!(i("/(unclosed/").len(), 0, "an invalid regex is skipped, not fatal");
+    }
+
+    #[test]
+    fn glob() {
+        assert!(glob_match("/*", "/") && glob_match("/a*b", "/aXXb") && glob_match("*", ""));
+        assert!(!glob_match("/a*b", "/aXXc") && !glob_match("/a", "/ab"));
+        assert!(glob_match("/*/*/c*", "/x/y/cz") && glob_match("**", "abc"));
+    }
+
+    /// A script listing 20,000 sites (like anti-adblock helpers) must stay cheap to load and match.
+    #[test]
+    fn many_sites_stay_cheap() {
+        let patterns: Vec<String> = (0..20_000).map(|n| format!("*://*.site{n}.com/*")).collect();
+        let started = std::time::Instant::now();
+        let m = UrlMatcher::new(&patterns, &[]);
+        assert_eq!(m.len(), 20_000);
+        for n in (0..20_000).step_by(997) {
+            assert!(m.is_match(&format!("https://www.site{n}.com/page")));
+        }
+        for _ in 0..10_000 {
+            assert!(!m.is_match("https://unrelated.example.org/path?q=1"));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     fn fixture() -> (tempdir::Dir, UserScripts) {

@@ -349,7 +349,7 @@ views.https = async () => {
       <div class="card hero ${state}">
         <div class="shield">${SHIELD}</div>
         <div><div class="title">${esc(title)}</div>
-          <div class="hint">${c ? `${fmt(c.engine.rules)} rules from ${c.engine.lists} web lists · engine built in ${c.engine.ms} ms` : esc(st.binary ? '' : 'Core binary missing: run "cargo build --release" in adhush\\core')}</div></div>
+          <div class="hint">${c ? `${fmt(c.engine.rules)} rules from ${c.engine.lists} web lists · engine built in ${c.engine.ms} ms${c.memory ? ` · using ${fmt(c.memory.privateMb)} MB of memory` : ''}` : esc(st.binary ? '' : 'Core binary missing: run "cargo build --release" in adhush\\core')}</div></div>
         <div class="spacer"></div>${sw('h-on', h.enabled, 'big')}
       </div>
       ${c ? `<div class="tiles">
@@ -590,6 +590,8 @@ views.apps = async (params) => {
   render();
 };
 
+const HEAVY_SCRIPT_SITES = 5000;
+
 views.extensions = async (params) => {
   const pending = params.get('install');
   const render = async () => {
@@ -607,7 +609,8 @@ views.extensions = async (params) => {
         ${items.length ? items.map((x) => `<div class="toggle-row">${sw(`ex-${x.id}`, x.enabled)}<div class="body">
             <div class="name">${esc(x.name)} <span class="badge">${x.type === 'style' ? 'userstyle' : 'userscript'}</span> <span class="hint">${esc(x.version || '')}</span></div>
             <div class="desc">${esc(x.description || '')}</div>
-            <div class="hint mono">${esc(x.type === 'style' ? `${x.sections} section(s)` : [...(x.matches || []), ...(x.includes || [])].slice(0, 4).join('  '))}</div>
+            <div class="hint mono">${esc(x.type === 'style' ? `${x.sections} section(s)` : (x.matches || []).join('  '))}</div>
+            ${x.type !== 'style' && x.siteCount > 4 ? `<div class="hint">Runs on ${fmt(x.siteCount)} site patterns.</div>` : ''}
           </div><button class="small" data-edit="${x.id}">Edit</button><button class="small danger" data-del="${x.id}">Remove</button></div>`).join('') : '<div class="empty">No extensions installed</div>'}
       </div>
       <div class="card"><h2>Options</h2>
@@ -617,7 +620,7 @@ views.extensions = async (params) => {
       </div>
       <div class="card" id="ex-editor" hidden><h2 id="ex-ed-title">Edit</h2><textarea id="ex-ed-code" class="editor" spellcheck="false"></textarea>
         <div class="row" style="margin-top:8px"><button id="ex-ed-save" class="primary">Save</button><button id="ex-ed-close">Close</button></div></div>`;
-    const install = (body, msg) => act(() => api('POST', '/api/extensions', body), msg).then((e) => { toast(`${e.name} ${e.version || ''} installed`); location.hash = '#/extensions'; return render(); });
+    const install = (body, msg) => act(() => api('POST', '/api/extensions', body), msg).then((e) => { const sites = (e.matches?.length || 0) + (e.includes?.length || 0); toast(`${e.name} ${e.version || ''} installed${sites >= HEAVY_SCRIPT_SITES ? `. It runs on ${fmt(sites)} site patterns` : ''}`); location.hash = '#/extensions'; return render(); });
     if ($('#ex-confirm')) $('#ex-confirm').onclick = () => install({ url: pending });
     $('#ex-install').onclick = () => $('#ex-url').value.trim() && install({ url: $('#ex-url').value.trim() });
     $('#ex-paste').onclick = () => $('#ex-code').value.trim() && install({ code: $('#ex-code').value });

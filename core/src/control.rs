@@ -36,8 +36,10 @@ fn status_json(st: &State) -> serde_json::Value {
         }
         None => serde_json::json!({ "running": false, "enabled": cfg.driver_enabled, "error": *st.driver_error.lock().unwrap() }),
     };
+    let memory = crate::proc::own_memory().map(|(private, ws)| serde_json::json!({ "privateMb": private / 1048576, "workingSetMb": ws / 1048576 }));
     serde_json::json!({
         "driver": driver,
+        "memory": memory,
         "running": true,
         "version": env!("CARGO_PKG_VERSION"),
         "proxyPort": st.proxy_port,
