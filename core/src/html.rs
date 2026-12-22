@@ -21,9 +21,23 @@ pub fn decode(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
             }
         }
         "br" => brotli::Decompressor::new(data, 4096).take(MAX_DECODED).read_to_end(&mut out).is_ok(),
-        _ => false, // zstd and others: leave the response untouched
+        "zstd" => decode_zstd(data, &mut out).is_some(),
+        _ => false, // unknown: leave the response untouched
     };
     ok.then_some(out)
+}
+
+/// A zstd body may hold several frames, one after another.
+fn decode_zstd(mut data: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    while !data.is_empty() {
+        let mut frame = ruzstd::decoding::StreamingDecoder::new(&mut data).ok()?;
+        let room = MAX_DECODED.checked_sub(out.len() as u64)?;
+        (&mut frame).take(room).read_to_end(out).ok()?;
+        if out.len() as u64 >= MAX_DECODED {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -214,6 +228,15 @@ mod tests {
         );
         // A policy without script-src falls back to default-src for scripts.
         assert_eq!(patch_csp("require-trusted-types-for 'script'", "n1", true), "require-trusted-types-for 'script'");
+    }
+
+    #[test]
+    fn zstd_pages_are_read() {
+        let page = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x1f, 0xf9, 0x00, 0x00, 0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e, 0x3c, 0x68, 0x65, 0x61, 0x64, 0x3e, 0x3c, 0x2f, 0x68, 0x65, 0x61, 0x64, 0x3e, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x3c, 0x2f, 0x68, 0x74, 0x6d, 0x6c, 0x3e];
+        assert_eq!(decode("zstd", &page).unwrap(), b"<html><head></head>hello</html>");
+        assert_eq!(decode("zstd", &[page, page].concat()).unwrap().len(), 62, "several frames");
+        assert!(decode("zstd", &page[..page.len() - 6]).is_none(), "a cut-off page is passed on as it is");
+        assert!(decode("zstd", b"nonsense").is_none());
     }
 
     #[test]

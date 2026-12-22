@@ -29,6 +29,13 @@ export function brokenSitePatch(s, host, broken) {
   };
 }
 
+// Sites that were switched off, but whose allowlist entry is gone: AdHush was turned back on there from
+// the extension or the lists page, so the HTTPS exclusion has to go too, or web filtering stays off.
+export function sitesTurnedBackOn(s) {
+  const off = new Set(s.filtering.allowlist.domains.filter((d) => typeof d === 'string' || d.enabled !== false).map((d) => d.name ?? d));
+  return (s.filtering.brokenSites || []).filter((h) => !off.has(h));
+}
+
 const covers = (host, d) => host === d || host.endsWith('.' + d);
 
 // Settings patch that hides AdHush from one site ("This site detected AdHush"), or stops doing so.

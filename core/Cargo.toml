@@ -1,6 +1,6 @@
 [package]
 name = "adhush-core"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "AdHush HTTP/HTTPS content filtering proxy (network + cosmetic rules)"
@@ -26,6 +26,7 @@ rcgen = { version = "0.14.10", features = ["pem", "x509-parser"] }
 regex = "1.13.1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8.5"
+ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 time = "0.3.55"

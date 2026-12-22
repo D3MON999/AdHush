@@ -889,6 +889,8 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
         for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
             parts.headers.remove(name);
         }
+        // Without this the server can't answer with a page packed against a dictionary only the browser has.
+        parts.headers.remove("available-dictionary");
     }
     // Body-less requests can be retried once if the upstream connection fails to establish.
     let retry = matches!(method, Method::GET | Method::HEAD).then(|| (parts.uri.clone(), parts.headers.clone()));

@@ -21,6 +21,7 @@ import { UserscriptManager } from './userscripts.js';
 import { Notifications } from './notifications.js';
 import { secureDnsRules, SELFTEST_RULE } from './browserguard.js';
 import { checkedHostRules, hidingFromSites } from './hide.js';
+import { brokenSitePatch, sitesTurnedBackOn } from './sites.js';
 import { runSelfTest } from './selftest.js';
 import { logger } from './log.js';
 
@@ -166,6 +167,11 @@ export class App {
     return this.filters.filters.filter((f) => f.enabled && f.scope === 'content').map((f) => f.id);
   }
 
+  // Finish turning AdHush back on for sites whose allowlist entry was removed.
+  filterSitesAgain() {
+    for (const host of sitesTurnedBackOn(this.settings.get())) this.settings.update(brokenSitePatch(this.settings.get(), host, false));
+  }
+
   hiding() {
     return hidingFromSites(this.settings.get(), this.webListIds());
   }
@@ -202,6 +208,7 @@ export class App {
   }
 
   onSettingsChange(sections) {
+    if (sections.includes('filtering')) this.filterSitesAgain();
     const s = this.settings.get();
     if (sections.includes('dns')) {
       this.resolver.close();
@@ -244,6 +251,7 @@ export class App {
   }
 
   async start() {
+    this.filterSitesAgain();
     this.rebuildEngine();
     this.settings.on('change', (sections) => this.onSettingsChange(sections));
     this.filters.on('change', () => {

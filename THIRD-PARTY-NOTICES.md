@@ -26,7 +26,7 @@ data and formats AdHush works with; it is not affiliated with or endorsed by the
 
 ## Rust libraries
 
-232 crates.
+234 crates.
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
@@ -172,6 +172,7 @@ data and formats AdHush works with; it is not affiliated with or endorsed by the
 | rustls-native-certs | 0.8.5 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls-native-certs (*) |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types (*) |
 | rustls-webpki | 0.103.16 | ISC | https://github.com/rustls/webpki |
+| ruzstd | 0.9.1 | MIT | https://github.com/KillingSpark/zstd-rs |
 | schannel | 0.1.30 | MIT | https://github.com/steffengy/schannel-rs |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | https://github.com/bluss/scopeguard |
 | seahash | 4.1.0 | MIT | https://gitlab.redox-os.org/redox-os/seahash |
@@ -213,6 +214,7 @@ data and formats AdHush works with; it is not affiliated with or endorsed by the
 | tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
 | tray-icon | 0.26.1 | MIT OR Apache-2.0 | https://github.com/tauri-apps/tray-icon |
 | try-lock | 0.2.5 | MIT | https://github.com/seanmonstar/try-lock |
+| twox-hash | 2.1.5 | MIT | https://github.com/shepmaster/twox-hash |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation |

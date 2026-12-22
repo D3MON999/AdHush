@@ -6,6 +6,7 @@ import path from 'node:path';
 import { App } from '../src/app.js';
 import { describeExit } from '../src/core.js';
 import { FIREFOX_ID, firefoxManifest } from '../scripts/firefox-extension.mjs';
+import { brokenSitePatch } from '../src/sites.js';
 import { CHECKED_HOSTS } from '../src/hide.js';
 import { siteHides, handle } from '../host/host.mjs';
 import { UserscriptManager } from '../src/userscripts.js';
@@ -237,4 +238,19 @@ test('Firefox extension: right manifest, and setup lets the same ID in', () => {
   assert.equal(ff.browser_specific_settings.gecko.id, FIREFOX_ID);
   const setup = fs.readFileSync(new URL('../installer/post-install.ps1', import.meta.url), 'utf8');
   assert.ok(setup.includes(`allowed_extensions = @('${FIREFOX_ID}')`));
+});
+
+test('turning a site back on also filters its pages again', (t) => {
+  const app = makeApp(t);
+  app.settings.on('change', (sections) => { if (sections.includes('filtering')) app.filterSitesAgain(); });
+  const mine = app.settings.get().https.exclusions.length;
+  app.settings.update(brokenSitePatch(app.settings.get(), 'site.org', true));
+  app.settings.update(brokenSitePatch(app.settings.get(), 'other.org', true));
+  assert.ok(app.settings.get().https.exclusions.includes('site.org'));
+  // what the extension's switch does
+  app.settings.update({ filtering: { allowlist: { domains: app.settings.get().filtering.allowlist.domains.filter((d) => d.name !== 'site.org') } } });
+  const s = app.settings.get();
+  assert.ok(!s.https.exclusions.includes('site.org') && !s.filtering.brokenSites.includes('site.org'));
+  assert.ok(s.https.exclusions.includes('other.org'), 'a site still switched off stays off');
+  assert.equal(s.https.exclusions.length, mine + 1);
 });
