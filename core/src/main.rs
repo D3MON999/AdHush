@@ -113,6 +113,7 @@ async fn run() -> Result<()> {
         app_stats: Mutex::new(HashMap::new()),
         userscripts: RwLock::new(Arc::new(Default::default())),
         driver: std::sync::OnceLock::new(),
+        recheck: tokio::sync::watch::channel(0).0,
         driver_error: Mutex::new(None),
     });
 

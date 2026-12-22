@@ -33,6 +33,7 @@ if (Test-Path $thumbFile) {
 
 foreach ($k in 'HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.adhush.host',
                'HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.adhush.host',
-               'HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.adhush.host') {
+               'HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.adhush.host',
+               'HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\com.adhush.host') {
     if (Test-Path $k) { Remove-Item $k -Force }
 }

@@ -75,6 +75,8 @@ fn script_safe(js: &str) -> String {
 pub struct Snippet<'a> {
     /// Element-hiding selectors.
     pub selectors: &'a [String],
+    /// The user's own hidden elements; the runtime also enforces them against the page's scripts.
+    pub user: &'a [String],
     /// Raw CSS rules (`#$#`).
     pub css: &'a [String],
     /// Scripts that must run before page scripts (privacy API blocking, `#%#` rules).
@@ -88,7 +90,7 @@ pub struct Snippet<'a> {
 
 impl Snippet<'_> {
     pub fn has_script(&self) -> bool {
-        !self.early_js.is_empty() || !self.scriptlets.trim().is_empty() || !self.procedural.is_empty() || self.endpoint.is_some()
+        !self.early_js.is_empty() || !self.scriptlets.trim().is_empty() || !self.procedural.is_empty() || !self.user.is_empty() || self.endpoint.is_some()
     }
 }
 
@@ -97,16 +99,16 @@ pub fn build_snippet(sn: &Snippet) -> Vec<u8> {
     let nonce = sn.nonce;
     let mut s = String::new();
     if !sn.early_js.is_empty() {
-        s.push_str(&format!("<script nonce=\"{nonce}\" data-adhush>"));
+        s.push_str(&format!("<script nonce=\"{nonce}\">"));
         for js in sn.early_js {
             s.push_str(&format!("try{{{}\n}}catch(e){{}}\n", script_safe(js)));
         }
         s.push_str("</script>");
     }
-    if !sn.selectors.is_empty() || !sn.css.is_empty() {
-        s.push_str(&format!("<style nonce=\"{nonce}\" data-adhush>"));
+    if !sn.selectors.is_empty() || !sn.user.is_empty() || !sn.css.is_empty() {
+        s.push_str(&format!("<style nonce=\"{nonce}\">"));
         // One rule per selector: an invalid selector must not void the others.
-        for sel in sn.selectors {
+        for sel in sn.selectors.iter().chain(sn.user) {
             if !sel.contains('<') && !sel.contains('{') {
                 s.push_str(sel);
                 s.push_str("{display:none!important}");
@@ -124,15 +126,15 @@ pub fn build_snippet(sn: &Snippet) -> Vec<u8> {
     if !scriptlets.trim().is_empty() {
         // uBlock Origin scriptlets share state through `scriptletGlobals`.
         s.push_str(&format!(
-            "<script nonce=\"{nonce}\" data-adhush>(function(){{try{{const scriptletGlobals={{}};\n{}\n}}catch(e){{}}}})();</script>",
+            "<script nonce=\"{nonce}\">(function(){{try{{const scriptletGlobals={{}};\n{}\n}}catch(e){{}}}})();</script>",
             script_safe(scriptlets)
         ));
     }
-    if !procedural.is_empty() || endpoint.is_some() {
+    if !procedural.is_empty() || !sn.user.is_empty() || endpoint.is_some() {
         let procedural: Vec<serde_json::Value> = procedural.iter().filter_map(|p| serde_json::from_str(p).ok()).collect();
-        let cfg = serde_json::json!({ "p": procedural, "e": endpoint, "n": nonce });
+        let cfg = serde_json::json!({ "p": procedural, "u": sn.user, "e": endpoint, "n": nonce });
         s.push_str(&format!(
-            "<script nonce=\"{nonce}\" data-adhush>{}</script>",
+            "<script nonce=\"{nonce}\">{}</script>",
             script_safe(&RUNTIME.replace("})(CFG);", &format!("}})({cfg});")))
         ));
     }
@@ -184,6 +186,15 @@ mod tests {
         let mut html = b"<!doctype html><HTML><Head lang=x><title>t</title>".to_vec();
         assert!(inject(&mut html, b"<style></style>"));
         assert_eq!(String::from_utf8(html).unwrap(), "<!doctype html><HTML><Head lang=x><style></style><title>t</title>");
+    }
+
+    #[test]
+    fn pages_get_no_product_name() {
+        let own = [".mine".to_string()];
+        let sn = Snippet { user: &own, endpoint: Some("/x/c"), nonce: "n", ..Default::default() };
+        let out = String::from_utf8(build_snippet(&sn)).unwrap();
+        assert!(sn.has_script() && out.contains(".mine{display:none!important}") && out.contains("\"u\":[\".mine\"]"));
+        assert!(!out.to_ascii_lowercase().contains("adhush"), "a website could search for it");
     }
 
     #[test]

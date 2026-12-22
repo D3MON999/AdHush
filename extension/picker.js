@@ -26,18 +26,41 @@
   const up = shadow.querySelector('.up');
   let picked = null;
 
+  // Many sites build class names like "css-1x2y3z", "sc-1i43xsx-0" or "iHjIXt" that change with every
+  // update, and a rule made of them would stop working. Prefer names a person wrote.
+  function looksGenerated(name) {
+    if (/\d{3,}/.test(name) || /^(css|sc|jsx|jss|svelte|emotion|styles?)-/.test(name) || /-sc-|__[\w-]*[0-9][\w-]*$/.test(name)) return true;
+    return name.split(/[-_]+/).some((w) => {
+      const digits = (w.match(/\d/g) || []).length;
+      const switches = (w.match(/[a-z][A-Z]|[A-Z]{2}[a-z]/g) || []).length;
+      return (w.length >= 5 && digits >= 2 && /[a-z]/i.test(w) && !/^[a-z]+\d+$/i.test(w)) || (w.length <= 8 && w.length >= 5 && switches >= 2 && !/^[A-Za-z][a-z]+([A-Z][a-z]+)*$/.test(w));
+    });
+  }
+  const STATE = /^(active|hover|focus|open|opened|show|shown|visible|selected|current|loaded|loading|lazyloaded|is-.*|has-.*)$/;
+  // Attributes sites use to name a part of the page; these outlive redesigns.
+  const NAMING = ['data-testid', 'data-test-id', 'data-test', 'data-qa', 'data-component', 'data-module', 'data-a-target', 'data-ad-slot', 'data-ad-unit', 'aria-label', 'name'];
+
   const cssEscape = (s) => (window.CSS?.escape ? CSS.escape(s) : s.replace(/[^\w-]/g, '\\$&'));
-  // Short, stable selector: id if unique, else tag + stable classes, walking up until unique.
+  // What names this one element: an attribute, else classes. '' if nothing about it is lasting.
+  function namePart(n) {
+    for (const a of NAMING) {
+      const v = n.getAttribute(a);
+      if (v && v.length <= 60 && !/\d{3,}|["\\\n<{}]/.test(v)) return `[${a}="${v}"]`;
+    }
+    return [...n.classList].filter((c) => !looksGenerated(c) && !STATE.test(c)).slice(0, 3).map((c) => '.' + cssEscape(c)).join('');
+  }
+
+  // Short, lasting selector: id if unique, else tag + name, walking up until it is unique.
   function selectorFor(el) {
     const parts = [];
     for (let n = el; n && n.nodeType === 1 && n !== document.documentElement; n = n.parentElement) {
-      if (n.id && !/\d{3,}/.test(n.id) && document.querySelectorAll('#' + cssEscape(n.id)).length === 1) {
+      if (n.id && !looksGenerated(n.id) && document.querySelectorAll('#' + cssEscape(n.id)).length === 1) {
         parts.unshift('#' + cssEscape(n.id));
         break;
       }
       let part = n.localName;
-      const classes = [...n.classList].filter((c) => !/\d{3,}|^(active|hover|open|show|visible)$/.test(c)).slice(0, 3);
-      if (classes.length) part += classes.map((c) => '.' + cssEscape(c)).join('');
+      const name = namePart(n);
+      if (name) part += name;
       else if (n.parentElement) {
         const same = [...n.parentElement.children].filter((c) => c.localName === n.localName);
         if (same.length > 1) part += `:nth-of-type(${same.indexOf(n) + 1})`;
@@ -101,13 +124,13 @@
   go.onclick = async () => {
     const selector = input.value.trim();
     go.disabled = true;
-    const r = await chrome.runtime.sendMessage({ type: 'native', body: { cmd: 'rule', rule: `${host}##${selector}` } });
+    const r = await chrome.runtime.sendMessage({ type: 'block', host, selector });
     if (!r?.ok) {
       count.textContent = r?.error || 'Failed';
       go.disabled = false;
       return;
     }
-    // Hide right away; the filter applies the rule on the next page load.
+    // The rule is saved. Hide it here too, in case the browser refused the style (background.js).
     document.querySelectorAll(selector).forEach((el) => el.style.setProperty('display', 'none', 'important'));
     stop();
   };

@@ -41,6 +41,9 @@ export const DEFAULTS = {
     // While web filtering is on, answer HTTPS-record lookups with no data, so browsers don't use
     // Encrypted Client Hello: it hides the real site from the filter and can make pages fail to load.
     blockEch: true,
+    // "Hide AdHush from websites": see hide.js and Config.hide_from_sites in the core.
+    hideFromSites: false,
+    hideSites: [], // or only on these sites ("This site detected AdHush")
     exclusions: [],
     corePath: '',
     // Driver mode: WinDivert redirects selected apps' traffic (needs administrator rights).

@@ -317,6 +317,16 @@ dialog.modal h2 { font-size: 19px; margin-bottom: 8px; }
 .pause-label { flex-basis: 100%; font-size: 12px; opacity: .7; }
 .launch-actions:has(.pause-label) button { flex: 1; padding-inline: 4px; white-space: nowrap; }
 .launch-actions button { min-height: 30px; padding: 4px 11px; font-size: 12.5px; box-shadow: none; }
+.power { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; min-height: 46px; margin-top: 14px; font-weight: 650; background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.power:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.power svg { width: 19px; height: 19px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; }
+.launch-main.on .power { background: var(--accent-ink); border-color: var(--accent-ink); color: var(--accent); }
+.launch-main.on .power:hover { background: color-mix(in srgb, var(--accent-ink) 86%, var(--accent)); }
+.hide-card { margin-bottom: 14px; }
+.rule-cell { overflow-wrap: anywhere; }
+.hide-card details { margin-top: 8px; }
+.hide-card summary { cursor: pointer; }
+.hide-card ul { margin: 6px 0 0; padding-left: 18px; }
 /* The one solid tile: accent background when protected */
 .launch-main.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .launch-main.on .launch-desc { color: color-mix(in srgb, var(--accent-ink) 70%, transparent); }
@@ -325,8 +335,6 @@ dialog.modal h2 { font-size: 19px; margin-bottom: 8px; }
 .launch-main.on .shield-mark svg path:last-child { stroke: var(--accent); }
 .launch-main.on .launch-actions button { background: transparent; color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent-ink) 30%, transparent); }
 .launch-main.on .launch-actions button:hover { background: color-mix(in srgb, var(--accent-ink) 10%, transparent); }
-.launch-main.on .switch input:checked + span { background: var(--accent-ink); }
-.launch-main.on .switch span::before { background: var(--accent); }
 .launch-main.paused .shield-mark { background: var(--warn-soft); }
 .launch-main.paused .shield-mark svg { fill: var(--warn); }
 .launch { display: flex; flex-direction: column; padding: 18px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); color: var(--text); text-decoration: none; transition: border-color .18s var(--ease), background-color .18s var(--ease); }

@@ -122,12 +122,19 @@ test('native host commands', async () => {
     calls.push([method, p, body]);
     if (p === '/api/status') return { protection: { enabled: true, active: true } };
     if (p === '/api/lists/allowlist' && method === 'GET') return list;
+    if (p === '/api/sites/hide' && method === 'GET') return { all: false, sites: ['example.com'], ready: true };
+    if (p === '/api/rules') return { enabled: true, text: 'example.com##.a\nother.com##.b' };
     if (p === '/api/lists/allowlist' && method === 'PUT') { list = { ...list, ...body }; return list; }
     return {};
   };
   call.base = 'http://127.0.0.1:8899';
 
   assert.equal((await handle({ cmd: 'site', host: 'news.example.com' }, call)).allowlisted, true);
+  const site = await handle({ cmd: 'site', host: 'www.example.com' }, call);
+  assert.deepEqual(site.hiding, { ready: true, everywhere: false, here: true });
+  assert.deepEqual(site.elements, [{ site: 'example.com', selector: '.a' }]);
+  assert.equal((await handle({ cmd: 'report', host: 'www.example.com', hosts: ['ads.net'] }, call)).url, 'http://127.0.0.1:8899/#/report?site=example.com');
+  assert.deepEqual(calls.at(-1), ['POST', '/api/sites/seen', { host: 'example.com', hosts: ['ads.net'] }]);
   await handle({ cmd: 'allow', host: 'news.example.com', allowed: false }, call);
   assert.deepEqual(list.domains, [], 're-enabling filtering removes the covering parent entry');
   await handle({ cmd: 'allow', host: 'shop.test', allowed: true }, call);

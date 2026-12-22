@@ -96,5 +96,15 @@ Step 'register browser extension host' {
         New-Item -Path $k -Force | Out-Null
         Set-Item -Path $k -Value $manifest
     }
+    # Firefox names the extensions it lets in differently (ID from scripts\firefox-extension.mjs).
+    $firefox = Join-Path $hostDir 'com.adhush.host.firefox.json'
+    @{
+        name = 'com.adhush.host'; description = 'AdHush ad blocker'; type = 'stdio'
+        path = (Join-Path $hostDir 'adhush-host.cmd')
+        allowed_extensions = @('assistant@adhush.app')
+    } | ConvertTo-Json | Out-File -Encoding ascii $firefox
+    $k = 'HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\com.adhush.host'
+    New-Item -Path $k -Force | Out-Null
+    Set-Item -Path $k -Value $firefox
 }
 Log 'post-install finished'

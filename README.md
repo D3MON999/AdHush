@@ -58,7 +58,7 @@
   </tr>
 </table>
 
-The browser extension shows what was blocked on the page you're on, and lets you allow any of it in one click. AdHush also checks itself every few hours and only speaks up if something breaks, like a VPN taking over.
+The browser extension shows what was blocked on the page you're on, and lets you allow any of it in one click. It can also block any element you point at, hide AdHush from a site that detects it, and show a full report of what was blocked and why. AdHush also checks itself every few hours and only speaks up if something breaks, like a VPN taking over.
 
 Ad lists for sites in your language are suggested from your Windows languages, for example IndianList for India. You can also turn filtering off on chosen networks, like work Wi-Fi that needs its own DNS.
 

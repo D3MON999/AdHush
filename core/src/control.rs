@@ -46,6 +46,7 @@ fn status_json(st: &State) -> serde_json::Value {
         "httpsEnabled": cfg.https_enabled,
         "active": cfg.filtering_active(),
         "cosmetic": cfg.cosmetic,
+        "hideFromSites": cfg.hide_from_sites,
         "engine": { "rules": info.rules, "lists": info.lists, "extended": info.extended, "builtAt": info.built_at, "ms": info.build_ms },
         "privacy": cfg.privacy.is_some(),
         "antiDpi": cfg.anti_dpi,
@@ -70,13 +71,21 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Response<Body> {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(200)
                 .min(2000);
-            let items: Vec<_> = st.log.lock().unwrap().iter().rev().take(limit).cloned().collect();
+            // page=<site>: only what that site's pages asked for, subdomains included.
+            let page = query.split('&').find_map(|kv| kv.strip_prefix("page=")).unwrap_or("").to_ascii_lowercase();
+            let wanted = |p: &str| page.is_empty() || p == page || p.ends_with(&format!(".{page}"));
+            let items: Vec<_> = st.log.lock().unwrap().iter().rev().filter(|e| wanted(&e.page)).take(limit).cloned().collect();
             json(StatusCode::OK, serde_json::json!({ "items": items }))
         }
         (Method::POST, "/reload") => match state::reload(st.clone()).await {
             Ok(()) => json(StatusCode::OK, status_json(&st)),
             Err(e) => json(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({ "error": format!("{e:#}") })),
         },
+        // Settings only: applies at once, without rebuilding the rules.
+        (Method::POST, "/config") => {
+            st.reload_config();
+            json(StatusCode::OK, serde_json::json!({ "ok": true }))
+        }
         (Method::GET, "/apps") => {
             let apps = st.app_stats.lock().unwrap().clone();
             json(StatusCode::OK, serde_json::json!({ "apps": apps }))

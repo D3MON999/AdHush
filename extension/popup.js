@@ -19,13 +19,48 @@ function render(s) {
   $('site').checked = !s.allowlisted;
   $('site-desc').textContent = s.allowlisted ? 'AdHush is off for this site' : 'Filtering on this site';
   $('broken').hidden = !!s.allowlisted || !host;
+  $('report').hidden = !host;
+  // Hiding just here is pointless when it's on everywhere or AdHush is off for the site.
+  const h = s.hiding;
+  $('detected').hidden = !host || !!s.allowlisted || !h?.ready || h.everywhere;
+  $('detected').textContent = h?.here ? 'Hidden from this site. Stop hiding' : 'This site detected AdHush? Hide it here';
+  $('detected').dataset.here = h?.here ? '1' : '';
+  renderMine(s.elements || []);
+}
+
+// Elements blocked with the picker on this site, each with an Undo button.
+function renderMine(elements) {
+  $('mine').hidden = !elements.length;
+  $('mine-count').textContent = String(elements.length);
+  $('mine-list').replaceChildren(...elements.map(({ site, selector }) => {
+    const li = document.createElement('li');
+    const info = document.createElement('div');
+    const name = document.createElement('div');
+    name.className = 'name selector';
+    name.textContent = selector;
+    name.title = `${site}: ${selector}`;
+    info.append(name);
+    const undo = makeButton('Undo', async () => {
+      undo.disabled = true;
+      const r = await native({ cmd: 'unhide', host: site, selector });
+      if (!r.ok) {
+        undo.disabled = false;
+        return showError(r.error);
+      }
+      chrome.tabs.reload(tab.id);
+      await refresh();
+    });
+    undo.title = 'Show this element again';
+    li.append(info, undo);
+    return li;
+  }));
 }
 
 async function refresh() {
   const r = await native({ cmd: 'site', host });
   if (!r.ok) {
     showError(r.error);
-    for (const id of ['site', 'pick', 'pause', 'broken']) $(id).disabled = true;
+    for (const id of ['site', 'pick', 'pause', 'broken', 'report', 'detected']) $(id).disabled = true;
     return;
   }
   showError('');
@@ -68,7 +103,7 @@ async function showBlocked() {
   const r = await native({ cmd: 'blocked', hosts: Object.keys(seen.hosts) });
   if (!r.ok) return note(r.error);
   $('blocked-count').textContent = String(r.blocked.length);
-  if (!r.blocked.length) return note('Nothing was blocked on this page.');
+  if (!r.blocked.length) return note('No addresses blocked. The full report also shows what was removed inside the page.');
   const list = document.createElement('ul');
   for (const b of r.blocked.sort((x, y) => (seen.hosts[y.host]?.count || 0) - (seen.hosts[x.host]?.count || 0))) {
     const li = document.createElement('li');
@@ -110,6 +145,7 @@ async function run(body) {
     const u = new URL(tab.url);
     if (u.protocol === 'http:' || u.protocol === 'https:') host = u.hostname.replace(/^www\./, '');
   } catch {}
+  chrome.storage.session.remove('pickIn');
   $('host').textContent = host || 'This page';
   if (!host) {
     $('site').disabled = true;
@@ -118,8 +154,26 @@ async function run(body) {
   // Off for a site = allowlisted and never decrypted (cmd "broken"), so it can't break the site.
   $('site').onchange = (e) => run({ cmd: 'broken', host, broken: !e.target.checked }).then(() => chrome.tabs.reload(tab.id));
   $('broken').onclick = () => run({ cmd: 'broken', host, broken: true }).then(() => chrome.tabs.reload(tab.id));
+  $('detected').onclick = () => run({ cmd: 'detected', host, hide: !$('detected').dataset.here }).then(() => chrome.tabs.reload(tab.id));
+  $('report').onclick = async () => {
+    // With the permission given, the report also covers addresses blocked for the whole PC.
+    const seen = await chrome.runtime.sendMessage({ type: 'seen', tabId: tab.id });
+    const same = seen && seen.page === new URL(tab.url).hostname.toLowerCase();
+    const r = await native({ cmd: 'report', host, ...(same ? { hosts: Object.keys(seen.hosts) } : {}) });
+    if (r.ok) chrome.tabs.create({ url: r.url });
+    else showError(r.error);
+  };
   $('pause').onclick = () => run($('pause').dataset.state === 'paused' ? { cmd: 'resume' } : { cmd: 'pause', minutes: 30 });
   $('pick').onclick = async () => {
+    // Asked once: lets the extension keep blocked elements hidden on pages the web filter never sees.
+    // Saying no is fine. The prompt may close this popup; background.js then starts the picker.
+    const { askedSites } = await chrome.storage.local.get('askedSites');
+    if (!askedSites && !(await chrome.permissions.contains(ALL_SITES))) {
+      await Promise.all([chrome.storage.local.set({ askedSites: true }), chrome.storage.session.set({ pickIn: tab.id })]);
+      const allowed = await chrome.permissions.request(ALL_SITES).catch(() => false);
+      if (allowed) return window.close(); // background.js has it from here
+      await chrome.storage.session.remove('pickIn');
+    }
     const r = await chrome.runtime.sendMessage({ type: 'pick', tabId: tab.id });
     if (r.ok) window.close();
     else showError(r.error);

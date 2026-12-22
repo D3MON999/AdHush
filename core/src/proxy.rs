@@ -41,8 +41,30 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
 pub type HttpClient = hyper_util::client::legacy::Client<hyper_rustls::HttpsConnector<SplitConnector>, Body>;
 
-/// Same-origin path the in-page runtime calls for generic selectors of late-added elements.
-const COSMETIC_ENDPOINT: &str = "/__adhush__/cosmetic";
+/// Same-origin path prefix ("/<random>/") the injected scripts use to reach the proxy. It is new on
+/// every start, so a website can't probe a known address to find out AdHush is there.
+pub fn private_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| format!("/{}/", random_nonce()))
+}
+
+/// Answers generic selectors for late-added elements.
+fn cosmetic_endpoint_path() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| format!("{}c", private_prefix()))
+}
+
+/// Bot-protection services judge the TLS handshake, which is ours rather than the browser's, and
+/// then challenge or refuse the visitor. True when a page was answered by one of them.
+fn is_bot_challenge(status: StatusCode, h: &HeaderMap) -> bool {
+    if header_str(h, "cf-mitigated") == "challenge" || h.contains_key("x-amzn-waf-action") {
+        return true;
+    }
+    if !matches!(status.as_u16(), 403 | 405 | 429) {
+        return false;
+    }
+    h.contains_key("x-datadome") || h.contains_key("x-kpsdk-ct") || h.contains_key("x-iinfo") || header_str(h, "server").eq_ignore_ascii_case("akamaighost")
+}
 const PROBE_TTL: Duration = Duration::from_secs(3600);
 const AUTO_EXCLUDE_TTL: Duration = Duration::from_secs(3600);
 const MAX_HTML: usize = 32 * 1024 * 1024;
@@ -123,7 +145,6 @@ fn block_page(url: &str, rule: Option<&str>) -> Response<Body> {
     Response::builder()
         .status(StatusCode::FORBIDDEN)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header("x-adhush", "blocked")
         .body(full(body))
         .unwrap()
 }
@@ -137,19 +158,59 @@ fn redirect_response(data_url: &str) -> Option<Response<Body>> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, if mime.is_empty() { "text/plain" } else { mime })
-        .header("x-adhush", "redirected")
         .body(full(body))
         .ok()
 }
 
-fn blocked_response(rtype: &str, url: &str, rule: Option<&str>, redirect: Option<&str>) -> Response<Body> {
-    if let Some(r) = redirect.and_then(redirect_response) {
+/// Lets a cross-origin page read our answer, like the real server would (AdSense's own snippet loads
+/// its script with `crossorigin`, so without this even a stand-in script fails).
+fn allow_cross_origin(resp: &mut Response<Body>, req: &HeaderMap) {
+    let h = resp.headers_mut();
+    match req.get(header::ORIGIN) {
+        Some(origin) => {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            h.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+        None => {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        }
+    }
+    h.insert("cross-origin-resource-policy", HeaderValue::from_static("cross-origin"));
+    for (asked, allowed) in [("access-control-request-headers", header::ACCESS_CONTROL_ALLOW_HEADERS), ("access-control-request-method", header::ACCESS_CONTROL_ALLOW_METHODS)] {
+        if let Some(v) = req.get(asked) {
+            h.insert(allowed, v.clone());
+        }
+    }
+}
+
+/// An empty but successful answer of the right kind, so the page sees no failed request.
+fn quiet_response(rtype: &str) -> Response<Body> {
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    let (mime, body): (&str, &'static [u8]) = match rtype {
+        "script" => ("text/javascript; charset=utf-8", b""),
+        "stylesheet" => ("text/css; charset=utf-8", b""),
+        "image" => ("image/gif", GIF),
+        "subdocument" => ("text/html; charset=utf-8", b"<!doctype html><title></title>"),
+        _ => ("text/plain; charset=utf-8", b""),
+    };
+    Response::builder().header(header::CONTENT_TYPE, mime).header(header::CACHE_CONTROL, "no-store").body(full(body)).unwrap()
+}
+
+fn blocked_response(rtype: &str, url: &str, rule: Option<&str>, redirect: Option<&str>, req: &HeaderMap, quiet: bool) -> Response<Body> {
+    if let Some(mut r) = redirect.and_then(redirect_response) {
+        allow_cross_origin(&mut r, req);
+        return r;
+    }
+    if quiet && rtype != "document" && rtype != "websocket" {
+        let mut r = quiet_response(rtype);
+        allow_cross_origin(&mut r, req);
         return r;
     }
     if rtype == "document" || rtype == "subdocument" {
         return block_page(url, rule);
     }
-    Response::builder().status(StatusCode::FORBIDDEN).header("x-adhush", "blocked").body(empty()).unwrap()
+    Response::builder().status(StatusCode::FORBIDDEN).body(empty()).unwrap()
 }
 
 fn header_str<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
@@ -332,7 +393,6 @@ fn install_page(url: &str, ui_port: u16) -> Response<Body> {
     );
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header("x-adhush", "install-offer")
         .body(full(body))
         .unwrap()
 }
@@ -353,7 +413,7 @@ fn cosmetic_endpoint(st: &State, path_q: &str) -> Response<Body> {
     let classes: Vec<&str> = classes.split_whitespace().take(500).collect();
     let ids: Vec<&str> = ids.split_whitespace().take(500).collect();
     let selectors = if st.config().filtering_active() && st.config().cosmetic {
-        st.filter().generic_selectors(&page, &classes, &ids)
+        st.filter().generic_selectors(&page, &classes, &ids, st.config().hides_from(&url_host(&page).to_ascii_lowercase()))
     } else {
         Vec::new()
     };
@@ -529,6 +589,16 @@ async fn entry(st: Arc<State>, req: Request<Incoming>, app: Option<Arc<str>>) ->
     text_response(StatusCode::BAD_REQUEST, "This is the AdHush filtering proxy. Configure it as your HTTP/HTTPS proxy.")
 }
 
+fn auto_excluded(st: &State, host: &str) -> bool {
+    st.failed.lock().unwrap().get(host).is_some_and(|t| t.elapsed() < AUTO_EXCLUDE_TTL)
+}
+
+/// Does an open decrypted connection still belong here? The part of `decide` that can change.
+fn still_filtered(st: &State, host: &str) -> bool {
+    let cfg = st.config();
+    cfg.https_enabled && cfg.filtering_active() && !cfg.is_excluded(host) && !auto_excluded(st, host)
+}
+
 async fn decide(st: &State, host: &str, port: u16, tls: bool, app: Option<&str>) -> (bool, &'static str) {
     let cfg = st.config();
     if !tls {
@@ -551,8 +621,7 @@ async fn decide(st: &State, host: &str, port: u16, tls: bool, app: Option<&str>)
     if cfg.is_excluded(host) {
         return (false, "excluded");
     }
-    let auto_excluded = st.failed.lock().unwrap().get(host).is_some_and(|t| t.elapsed() < AUTO_EXCLUDE_TTL);
-    if auto_excluded {
+    if auto_excluded(st, host) {
         return (false, "auto-excluded");
     }
     match probe(st, host, port).await {
@@ -635,7 +704,7 @@ where
     if !intercept {
         Stats::inc(&st.stats.tunneled);
         if reason != "not-tls" && reason != "https-filtering-off" {
-            st.record(app.as_deref(), "CONNECT", &format!("{name}:{port}"), &name, "tunnel", reason, None, 0);
+            st.record(app.as_deref(), "CONNECT", &format!("{name}:{port}"), &name, "", "tunnel", reason, None, 0);
         }
         let mut remote = SplitStream::new(match upstream {
             Some(addr) => TcpStream::connect(addr).await?,
@@ -652,6 +721,7 @@ where
             let svc_state = st.clone();
             let svc_host = name.clone();
             let svc_app = app.clone();
+            let mut recheck = st.recheck.subscribe();
             let svc = service_fn(move |req: Request<Incoming>| {
                 let st = svc_state.clone();
                 let host = svc_host.clone();
@@ -668,10 +738,22 @@ where
             });
             let mut server = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             server.http2().max_header_list_size(MAX_HEADER_LIST);
-            server
-                .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let conn = server.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc);
+            tokio::pin!(conn);
+            // Switched off (protection, web filtering, this site) or stopped by a bot check: end the
+            // connection, so the browser's next one is decided afresh and goes straight to the site.
+            let done = loop {
+                tokio::select! {
+                    r = conn.as_mut() => break r,
+                    Ok(()) = recheck.changed() => {
+                        if !still_filtered(&st, &name) {
+                            conn.as_mut().graceful_shutdown(); // answers what is in flight, accepts nothing new
+                            break conn.await;
+                        }
+                    }
+                }
+            };
+            done.map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Err(e) => {
             // Typically the client does not trust our CA or pins certificates: stop intercepting this host.
@@ -679,7 +761,7 @@ where
             if st.config().auto_exclude {
                 st.failed.lock().unwrap().insert(name.clone(), Instant::now());
             }
-            st.record(app.as_deref(), "CONNECT", &format!("{name}:{port}"), &name, "tunnel", "interception-failed", Some(e.to_string()), 0);
+            st.record(app.as_deref(), "CONNECT", &format!("{name}:{port}"), &name, "", "tunnel", "interception-failed", Some(e.to_string()), 0);
         }
     }
     Ok(())
@@ -697,21 +779,22 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
     let host_port = if default_port { auth.host().to_string() } else { format!("{}:{port}", auth.host()) };
     let mut url = format!("{scheme}://{host_port}{path_q}");
     let method = req.method().clone();
-    if method == Method::GET && path_q.starts_with(COSMETIC_ENDPOINT) {
-        return cosmetic_endpoint(&st, &path_q);
-    }
-    if method == Method::POST && path_q.starts_with("/__adhush__/gm/") {
-        return gm_endpoint(&st, &path_q, req).await;
-    }
-    if method == Method::POST && path_q.starts_with("/__adhush__/xhr/") {
-        return xhr_endpoint(&st, &path_q, req).await;
+    if let Some(ours) = path_q.strip_prefix(private_prefix()) {
+        if method == Method::GET && ours.starts_with('c') {
+            return cosmetic_endpoint(&st, &path_q);
+        }
+        if method == Method::POST && ours.starts_with("gm/") {
+            return gm_endpoint(&st, &path_q, req).await;
+        }
+        if method == Method::POST && ours.starts_with("xhr/") {
+            return xhr_endpoint(&st, &path_q, req).await;
+        }
     }
     let rtype = request_type(req.headers(), &path_q);
     let cfg = st.config();
     let bypassed = app.as_deref().is_some_and(|a| cfg.bypass_apps.iter().any(|b| b == a));
     let active = cfg.filtering_active() && !bypassed;
     let filter = st.filter();
-    let privacy = if active { cfg.privacy.as_ref() } else { None };
     let is_frame = rtype == "document" || rtype == "subdocument";
     let mut action = "allowed";
     let mut rule = None;
@@ -724,12 +807,14 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
         if !r.is_empty() { r.to_string() } else if !o.is_empty() && o != "null" { o.to_string() } else { url.clone() }
     };
     let page_host = url_host(&source).to_ascii_lowercase();
+    let hiding = cfg.hides_from(&page_host);
+    let privacy = if !active { None } else if hiding { cfg.privacy_hidden.as_ref() } else { cfg.privacy.as_ref() };
     let third_party = rtype != "document" && is_third_party(&host, &page_host);
 
     if let Some(clean) = privacy.filter(|p| p.strip_tracking_params).and_then(|_| strip_tracking_params(&url)) {
         Stats::inc(&st.stats.rewritten);
         if rtype == "document" && method == Method::GET {
-            st.record(app.as_deref(), method.as_str(), &url, &host, rtype, "rewritten", Some("tracking parameters".into()), 302);
+            st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, "rewritten", Some("tracking parameters".into()), 302);
             return Response::builder().status(StatusCode::FOUND).header(header::LOCATION, clean).body(empty()).unwrap();
         }
         url = clean;
@@ -742,13 +827,15 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
             Verdict::Block { rule, redirect } => {
                 Stats::inc(&st.stats.blocked);
                 let action = if redirect.is_some() { "redirected" } else { "blocked" };
-                st.record(app.as_deref(), method.as_str(), &url, &host, rtype, action, rule.clone(), 403);
-                return blocked_response(rtype, &url, rule.as_deref(), redirect.as_deref());
+                let stand_in = if hiding && matches!(rtype, "script" | "xmlhttprequest") { filter.stand_in(&url) } else { None };
+                let resp = blocked_response(rtype, &url, rule.as_deref(), redirect.as_deref().or(stand_in), req.headers(), hiding);
+                st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, action, rule, resp.status().as_u16());
+                return resp;
             }
             Verdict::Rewrite { url: new_url, rule: r } => {
                 Stats::inc(&st.stats.rewritten);
                 if rtype == "document" && method == Method::GET {
-                    st.record(app.as_deref(), method.as_str(), &url, &host, rtype, "rewritten", r, 302);
+                    st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, "rewritten", r, 302);
                     return Response::builder()
                         .status(StatusCode::FOUND)
                         .header(header::LOCATION, new_url)
@@ -768,13 +855,13 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
         let path_only = path_q.split(['?', '#']).next().unwrap_or("");
         let us = st.userscripts();
         if us.detect_install && (path_only.ends_with(".user.js") || path_only.ends_with(".user.css")) {
-            st.record(app.as_deref(), method.as_str(), &url, &host, rtype, "install-offer", None, 200);
+            st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, "install-offer", None, 200);
             return install_page(&url, us.ui_port);
         }
     }
 
     if is_upgrade(req.headers()) {
-        st.record(app.as_deref(), method.as_str(), &url, &host, rtype, "websocket", None, 101);
+        st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, "websocket", None, 101);
         return forward_upgrade(st, req, scheme, &host, port, &url).await;
     }
 
@@ -796,6 +883,13 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
         }
         filter.extended.apply_request(&mut parts.headers, &host, &page_host);
     }
+    // Always fetch a page we may change in full: "304 Not Modified" would bring back the copy the
+    // browser saved earlier, without the rules added since (an element just blocked would return).
+    if want_inject {
+        for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
+            parts.headers.remove(name);
+        }
+    }
     // Body-less requests can be retried once if the upstream connection fails to establish.
     let retry = matches!(method, Method::GET | Method::HEAD).then(|| (parts.uri.clone(), parts.headers.clone()));
     let out = Request::from_parts(parts, boxed(body));
@@ -813,15 +907,26 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
         Ok(r) => r,
         Err(e) => {
             let detail = error_chain(&e);
-            st.record(app.as_deref(), method.as_str(), &url, &host, rtype, "error", Some(detail.clone()), 502);
+            st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, "error", Some(detail.clone()), 502);
             return text_response(StatusCode::BAD_GATEWAY, &format!("AdHush could not reach {host}: {detail}"));
         }
     };
     let status = resp.status().as_u16();
-    // Bot-protection services fingerprint our TLS handshake; let the next connection go direct.
-    if rtype == "document" && cfg.auto_exclude && header_str(resp.headers(), "cf-mitigated") == "challenge" {
-        st.failed.lock().unwrap().insert(host.clone(), Instant::now());
+    // A bot check stopped this page: from now on the browser talks to the site directly.
+    if rtype == "document" && scheme == "https" && cfg.auto_exclude && is_bot_challenge(resp.status(), resp.headers()) {
+        let first = st.failed.lock().unwrap().insert(host.clone(), Instant::now()).is_none_or(|t| t.elapsed() >= AUTO_EXCLUDE_TTL);
         action = "challenge-bypass";
+        st.recheck.send_modify(|n| *n += 1);
+        // Ask again over a direct connection, so the check is usually never seen. Once only.
+        if first && method == Method::GET {
+            st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, action, rule, status);
+            return Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(header::LOCATION, url)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(empty())
+                .unwrap();
+        }
     }
     let resp = if active && !filter.is_allowlisted(&source) {
         let (mut rp, rb) = resp.into_parts();
@@ -839,7 +944,7 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
         resp
     };
     let resp = if want_inject && resp.status() == StatusCode::OK && is_html(resp.headers()) {
-        let (r, injected) = inject_response(&st, resp, &url, rtype == "document", cfg.cosmetic, privacy).await;
+        let (r, injected) = inject_response(&st, resp, &url, rtype == "document", &cfg, privacy).await;
         if injected {
             action = "cosmetic";
         }
@@ -847,7 +952,7 @@ async fn handle(st: Arc<State>, req: Request<Incoming>, scheme: &str, authority:
     } else {
         pass(resp)
     };
-    st.record(app.as_deref(), method.as_str(), &url, &host, rtype, action, rule, status);
+    st.record(app.as_deref(), method.as_str(), &url, &host, &page_host, rtype, action, rule, status);
     resp
 }
 
@@ -858,9 +963,10 @@ async fn inject_response(
     resp: Response<Incoming>,
     url: &str,
     top_frame: bool,
-    cosmetic: bool,
+    cfg: &crate::config::Config,
     privacy: Option<&crate::privacy::Privacy>,
 ) -> (Response<Body>, bool) {
+    let cosmetic = cfg.cosmetic;
     let declared = resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > MAX_HTML) {
         return (pass(resp), false);
@@ -877,11 +983,12 @@ async fn inject_response(
     let filter = st.filter();
     let c = if cosmetic {
         let (classes, ids) = html::harvest_classes_ids(&doc);
-        filter.cosmetics(url, &classes, &ids)
+        filter.cosmetics(url, &classes, &ids, cfg.hides_from(&url_host(url).to_ascii_lowercase()))
     } else {
         crate::filter::Cosmetics { generichide: true, ..Default::default() }
     };
     let ext = if cosmetic && !filter.is_allowlisted(url) { filter.extended.page(url) } else { Default::default() };
+    let user = if cosmetic && !filter.is_allowlisted(url) { cfg.hides_for(&url_host(url).to_ascii_lowercase()) } else { Vec::new() };
     let nonce = random_nonce();
     let mut early_js: Vec<String> = Vec::new();
     if let Some(js) = privacy.map(|p| p.page_script()).filter(|js| !js.is_empty()) {
@@ -896,14 +1003,15 @@ async fn inject_response(
     }
     let snippet = html::Snippet {
         selectors: &c.selectors,
+        user: &user,
         css: &css,
         early_js: &early_js,
         scriptlets: &c.scriptlets,
         procedural: &c.procedural,
-        endpoint: (!c.generichide).then_some(COSMETIC_ENDPOINT),
+        endpoint: (!c.generichide).then(cosmetic_endpoint_path),
         nonce: &nonce,
     };
-    if (c.is_empty() && snippet.endpoint.is_none() && css.is_empty() && early_js.is_empty())
+    if (c.is_empty() && snippet.endpoint.is_none() && user.is_empty() && css.is_empty() && early_js.is_empty())
         || !html::inject(&mut doc, &html::build_snippet(&snippet))
     {
         return original(parts);
@@ -920,6 +1028,13 @@ async fn inject_response(
         if let Ok(v) = HeaderValue::from_str(&v) {
             parts.headers.append(header::CONTENT_SECURITY_POLICY, v);
         }
+    }
+    // Filtered pages are asked for again on every visit, so rule changes always show (see want_inject).
+    parts.headers.remove(header::ETAG);
+    parts.headers.remove(header::LAST_MODIFIED);
+    parts.headers.remove(header::EXPIRES);
+    if !header_str(&parts.headers, "cache-control").contains("no-store") {
+        parts.headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     }
     parts.headers.remove(header::CONTENT_ENCODING);
     parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(doc.len()));
@@ -983,5 +1098,35 @@ async fn forward_upgrade(st: Arc<State>, mut req: Request<Incoming>, scheme: &st
         }
         Ok(resp) => pass(resp),
         Err(e) => text_response(StatusCode::BAD_GATEWAY, &format!("WebSocket upstream failed: {e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_checks_are_recognised() {
+        let h = |list: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in list { m.insert(*k, HeaderValue::from_static(v)); }
+            m
+        };
+        assert!(is_bot_challenge(StatusCode::FORBIDDEN, &h(&[("cf-mitigated", "challenge")])));
+        assert!(is_bot_challenge(StatusCode::FORBIDDEN, &h(&[("x-datadome", "protected")])));
+        assert!(is_bot_challenge(StatusCode::FORBIDDEN, &h(&[("server", "AkamaiGHost")])));
+        assert!(!is_bot_challenge(StatusCode::OK, &h(&[("x-datadome", "protected"), ("x-iinfo", "1")])), "a normal page");
+        assert!(!is_bot_challenge(StatusCode::FORBIDDEN, &h(&[("server", "nginx")])));
+    }
+
+    #[test]
+    fn quiet_blocking_answers_like_a_working_server() {
+        let mut req = HeaderMap::new();
+        req.insert(header::ORIGIN, HeaderValue::from_static("https://site.org"));
+        let r = blocked_response("script", "https://ads.com/a.js", None, None, &req, true);
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["access-control-allow-origin"], "https://site.org");
+        assert_eq!(blocked_response("script", "https://ads.com/a.js", None, None, &req, false).status(), StatusCode::FORBIDDEN);
+        assert_eq!(blocked_response("document", "https://ads.com/", None, None, &req, true).status(), StatusCode::FORBIDDEN, "a page the user opened says it is blocked");
     }
 }

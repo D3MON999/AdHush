@@ -57,5 +57,8 @@ button.link:hover { background: var(--panel-2); }
 .blocked li > div { flex: 1; min-width: 0; }
 .blocked .name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .blocked li button { flex: 0 0 auto; min-height: 28px; padding: 4px 10px; font-size: 12.5px; }
+#mine li { padding-block: 6px; }
+#mine ul { max-height: 130px; }
+.blocked .selector { font: 12px/1.4 ui-monospace, Consolas, monospace; font-weight: 400; }
 .blocked .note { margin: 0; padding: 10px 12px; color: var(--muted); font-size: 12.5px; }
 .blocked .note button { display: block; width: 100%; margin-top: 8px; }

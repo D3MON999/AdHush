@@ -15,7 +15,22 @@ const TRUSTED: PermissionMask = PermissionMask::from_bits(1);
 /// Lists with an id below this are curated built-ins; higher ids are user-added custom lists.
 const CUSTOM_ID_START: i64 = 1000;
 
+/// Scripts that ad-block checks look for, and the harmless stand-in for each: (host, path part, resource).
+/// The lists use these stand-ins only on sites known to check; while hiding they are used everywhere.
+const STAND_INS: &[(&str, &str, &str)] = &[
+    ("googlesyndication.com", "/adsbygoogle.js", "googlesyndication_adsbygoogle.js"),
+    ("googletagservices.com", "/gpt.js", "googletagservices_gpt.js"),
+    ("doubleclick.net", "/gpt.js", "googletagservices_gpt.js"),
+    ("doubleclick.net", "/ad_status.js", "doubleclick_instream_ad_status.js"),
+    ("google-analytics.com", "/analytics.js", "google-analytics_analytics.js"),
+    ("google-analytics.com", "/ga.js", "google-analytics_ga.js"),
+    ("amazon-adsystem.com", "/apstag.js", "amazon_apstag.js"),
+    ("scorecardresearch.com", "/beacon.js", "scorecardresearch_beacon.js"),
+];
+
 pub struct ContentFilter {
+    /// STAND_INS with their resource as a `data:` URL.
+    stand_ins: Vec<(&'static str, &'static str, String)>,
     engine: Engine,
     /// AdGuard-specific rules adblock-rust does not handle (#$#, #%#, $removeheader, $cookie).
     pub extended: crate::extended::Extended,
@@ -58,6 +73,15 @@ pub fn url_host(url: &str) -> &str {
     authority.split(':').next().unwrap_or("")
 }
 
+/// Ad-block checks add an empty box with an ad-like class name and look whether it vanished. While
+/// hiding from websites, a class or id alone therefore only hides a box that holds something.
+fn spare_baits(selectors: Vec<String>, quiet: bool) -> Vec<String> {
+    if !quiet {
+        return selectors;
+    }
+    selectors.into_iter().map(|s| if s.contains("::") { s } else { format!("{s}:has(*)") }).collect()
+}
+
 fn count_rules(text: &str) -> usize {
     text.lines()
         .map(str::trim)
@@ -67,7 +91,7 @@ fn count_rules(text: &str) -> usize {
 
 impl ContentFilter {
     pub fn empty() -> Self {
-        Self { engine: Engine::default(), extended: Default::default(), allowlist: Vec::new(), rules: 0, lists: 0, resources: 0 }
+        Self { stand_ins: Vec::new(), engine: Engine::default(), extended: Default::default(), allowlist: Vec::new(), rules: 0, lists: 0, resources: 0 }
     }
 
     pub fn build(loaded: &Loaded) -> Self {
@@ -88,7 +112,18 @@ impl ContentFilter {
         }
         let mut engine = Engine::new_with_filter_set(set);
         engine.use_resources(loaded.resources.iter().cloned());
-        Self { engine, extended, allowlist: loaded.allowlist.clone(), rules, lists: loaded.lists.len(), resources: loaded.resources.len() }
+        let stand_ins = STAND_INS.iter().filter_map(|&(host, path, name)| {
+            let r = loaded.resources.iter().find(|r| r.name == name)?;
+            Some((host, path, format!("data:application/javascript;base64,{}", r.content)))
+        }).collect();
+        Self { stand_ins, engine, extended, allowlist: loaded.allowlist.clone(), rules, lists: loaded.lists.len(), resources: loaded.resources.len() }
+    }
+
+    /// The stand-in for a blocked script, if it is one that ad-block checks look for.
+    pub fn stand_in(&self, url: &str) -> Option<&str> {
+        let host = url_host(url).to_ascii_lowercase();
+        let path = url.split(['?', '#']).next().unwrap_or("");
+        self.stand_ins.iter().find(|(h, p, _)| (host == *h || host.ends_with(&format!(".{h}"))) && path.ends_with(p)).map(|(_, _, d)| d.as_str())
     }
 
     /// Allowlisted sites are not filtered at all (neither the page nor anything it loads).
@@ -117,14 +152,14 @@ impl ContentFilter {
 
     /// Cosmetic resources for a page, including generic rules for the classes and ids already
     /// present in its HTML.
-    pub fn cosmetics(&self, url: &str, classes: &HashSet<String>, ids: &HashSet<String>) -> Cosmetics {
+    pub fn cosmetics(&self, url: &str, classes: &HashSet<String>, ids: &HashSet<String>, quiet: bool) -> Cosmetics {
         if self.is_allowlisted(url) {
             return Cosmetics { generichide: true, ..Default::default() };
         }
         let res = self.engine.url_cosmetic_resources(url);
         let mut selectors: Vec<String> = res.hide_selectors.into_iter().collect();
         if !res.generichide {
-            selectors.extend(self.engine.hidden_class_id_selectors(classes, ids, &res.exceptions));
+            selectors.extend(spare_baits(self.engine.hidden_class_id_selectors(classes, ids, &res.exceptions), quiet));
         }
         selectors.sort();
         selectors.dedup();
@@ -143,7 +178,7 @@ impl ContentFilter {
     }
 
     /// Generic hiding selectors for classes/ids that appeared after the page loaded.
-    pub fn generic_selectors(&self, page_url: &str, classes: &[&str], ids: &[&str]) -> Vec<String> {
+    pub fn generic_selectors(&self, page_url: &str, classes: &[&str], ids: &[&str], quiet: bool) -> Vec<String> {
         if self.is_allowlisted(page_url) {
             return Vec::new();
         }
@@ -151,7 +186,7 @@ impl ContentFilter {
         if res.generichide {
             return Vec::new();
         }
-        self.engine.hidden_class_id_selectors(classes, ids, &res.exceptions)
+        spare_baits(self.engine.hidden_class_id_selectors(classes, ids, &res.exceptions), quiet)
     }
 }
 
@@ -222,7 +257,7 @@ mod tests {
         let f = filter("||ads.example.com^\n##.ad", &["site.org"]);
         assert!(matches!(f.check("https://ads.example.com/x.js", "https://www.site.org/", "script", "GET"), Verdict::Allow));
         assert!(matches!(f.check("https://ads.example.com/x.js", "https://other.org/", "script", "GET"), Verdict::Block { .. }));
-        assert!(f.cosmetics("https://site.org/", &["ad".to_string()].into(), &HashSet::new()).selectors.is_empty());
+        assert!(f.cosmetics("https://site.org/", &["ad".to_string()].into(), &HashSet::new(), false).selectors.is_empty());
         assert_eq!(url_host("https://user@[::1]:8443/p"), "::1");
         assert_eq!(url_host("http://Example.com:80/x?y"), "Example.com");
     }
@@ -240,19 +275,20 @@ mod tests {
     fn cosmetic_rules() {
         let f = filter("site.org##.banner\n##.ad-slot", &[]);
         let classes: HashSet<String> = ["ad-slot".to_string()].into();
-        let c = f.cosmetics("https://site.org/", &classes, &HashSet::new());
+        let c = f.cosmetics("https://site.org/", &classes, &HashSet::new(), false);
         assert!(c.selectors.contains(&".banner".to_string()));
         assert!(c.selectors.contains(&".ad-slot".to_string()));
-        assert_eq!(f.generic_selectors("https://site.org/", &["ad-slot"], &[]), vec![".ad-slot".to_string()]);
+        assert_eq!(f.generic_selectors("https://site.org/", &["ad-slot"], &[], false), vec![".ad-slot".to_string()]);
+        assert_eq!(f.generic_selectors("https://site.org/", &["ad-slot"], &[], true), vec![".ad-slot:has(*)".to_string()], "an empty bait box stays visible");
     }
 
     #[test]
     fn scriptlets_and_trust() {
         let f = filter_with(vec![(1, "site.org##+js(set, adsEnabled, false)\nsite.org##+js(trusted-set-cookie, a=1)"), (1001, "other.org##+js(trusted-set-cookie, a=1)")], &[]);
-        let c = f.cosmetics("https://site.org/", &HashSet::new(), &HashSet::new());
+        let c = f.cosmetics("https://site.org/", &HashSet::new(), &HashSet::new(), false);
         assert!(c.scriptlets.contains("setConstant(\"adsEnabled\", \"false\")"), "{}", c.scriptlets);
         assert!(c.scriptlets.contains("trustedSetCookie"), "built-in lists may use trusted scriptlets");
-        let o = f.cosmetics("https://other.org/", &HashSet::new(), &HashSet::new());
+        let o = f.cosmetics("https://other.org/", &HashSet::new(), &HashSet::new(), false);
         assert!(!o.scriptlets.contains("trustedSetCookie"), "custom lists must not use trusted scriptlets");
     }
 
@@ -275,7 +311,7 @@ mod tests {
     #[test]
     fn adguard_syntax_reaches_both_engines() {
         let f = filter("site.org#%#//scriptlet('set-constant', 'adsOn', 'false')\nsite.org#$#.x { display: none !important; }", &[]);
-        let c = f.cosmetics("https://site.org/", &HashSet::new(), &HashSet::new());
+        let c = f.cosmetics("https://site.org/", &HashSet::new(), &HashSet::new(), false);
         assert!(c.scriptlets.contains("setConstant(\"adsOn\", \"false\")"), "{}", c.scriptlets);
         assert_eq!(f.extended.page("https://site.org/").css.len(), 1);
     }
@@ -283,7 +319,7 @@ mod tests {
     #[test]
     fn procedural_filters() {
         let f = filter("site.org##div.post:has-text(Sponsored)\nsite.org##.promo:remove()", &[]);
-        let c = f.cosmetics("https://site.org/", &HashSet::new(), &HashSet::new());
+        let c = f.cosmetics("https://site.org/", &HashSet::new(), &HashSet::new(), false);
         assert!(c.procedural.iter().any(|p| p.contains("has-text") && p.contains("Sponsored")), "{:?}", c.procedural);
         assert!(c.procedural.iter().any(|p| p.contains("\"remove\"")), "{:?}", c.procedural);
     }

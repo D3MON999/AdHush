@@ -55,6 +55,8 @@ pub struct LogEntry {
     pub method: String,
     pub url: String,
     pub host: String,
+    /// The site whose page asked for this (empty for connections we don't look into).
+    pub page: String,
     #[serde(rename = "type")]
     pub rtype: String,
     pub action: String,
@@ -89,6 +91,8 @@ pub struct State {
     pub userscripts: RwLock<Arc<crate::userscripts::UserScripts>>,
     pub driver: std::sync::OnceLock<Arc<crate::divert::Shared>>,
     pub driver_error: Mutex<Option<String>>,
+    /// Changes whenever open connections should check if they may still be filtered.
+    pub recheck: tokio::sync::watch::Sender<u64>,
 }
 
 impl State {
@@ -105,7 +109,7 @@ impl State {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record(&self, app: Option<&str>, method: &str, url: &str, host: &str, rtype: &str, action: &str, rule: Option<String>, status: u16) {
+    pub fn record(&self, app: Option<&str>, method: &str, url: &str, host: &str, page: &str, rtype: &str, action: &str, rule: Option<String>, status: u16) {
         if let Some(a) = app {
             let mut stats = self.app_stats.lock().unwrap();
             let s = stats.entry(a.to_string()).or_default();
@@ -133,6 +137,7 @@ impl State {
             method: method.to_string(),
             url,
             host: host.to_string(),
+            page: page.to_string(),
             rtype: rtype.to_string(),
             action: action.to_string(),
             rule,
@@ -150,6 +155,7 @@ impl State {
             Ok(c) => {
                 crate::split::configure(c.anti_dpi, c.anti_dpi_tls_fragment, c.anti_dpi_http);
                 *self.config.write().unwrap() = Arc::new(c);
+                self.recheck.send_modify(|n| *n += 1);
             }
             Err(e) => log::warn!("config reload failed: {e:#}"),
         }
@@ -178,5 +184,6 @@ pub async fn reload(state: Arc<State>) -> Result<()> {
     crate::split::configure(cfg.anti_dpi, cfg.anti_dpi_tls_fragment, cfg.anti_dpi_http);
     *state.config.write().unwrap() = Arc::new(cfg);
     state.probes.lock().unwrap().clear();
+    state.recheck.send_modify(|n| *n += 1);
     Ok(())
 }

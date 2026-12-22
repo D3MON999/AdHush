@@ -33,6 +33,40 @@ pub struct Config {
     pub anti_dpi: bool,
     pub anti_dpi_tls_fragment: usize,
     pub anti_dpi_http: bool,
+    /// "Hide AdHush from websites": answer blocked requests quietly and send nothing unusual.
+    pub hide_from_sites: bool,
+    /// Or only on these sites.
+    pub hide_sites: Vec<String>,
+    /// `privacy` without what a site could notice, for the sites we hide from.
+    pub privacy_hidden: Option<crate::privacy::Privacy>,
+    /// The user's own element-hiding rules as (site, CSS selector), mostly from "Block element".
+    /// Kept here as well as in the engine, so a new one works before the engine is rebuilt.
+    pub user_hides: Vec<(String, String)>,
+}
+
+/// Selector functions that are not CSS: the engine turns those rules into procedural filters.
+const PROCEDURAL: &[&str] = &[
+    ":has-text(", ":contains(", ":upward(", ":nth-ancestor(", ":xpath(", ":matches-", ":min-text-length(", ":others(",
+    ":watch-attr", ":remove(", ":remove-attr(", ":remove-class(", ":style(", ":-abp-", ":if(", ":if-not(",
+];
+
+/// Plain `site##selector` lines of the user's rules, without the ones a `#@#` line cancels.
+fn parse_user_hides(text: &str) -> Vec<(String, String)> {
+    let split = |line: &str, marker: &str| -> Vec<(String, String)> {
+        let Some((sites, selector)) = line.split_once(marker) else { return Vec::new() };
+        let selector = selector.trim();
+        if sites.is_empty() || sites.contains(['~', '*', '/', ' ', '#']) || selector.is_empty() || selector.starts_with(['+', '^'])
+            || selector.contains(['{', '<']) || PROCEDURAL.iter().any(|p| selector.contains(p))
+        {
+            return Vec::new();
+        }
+        sites.split(',').map(|s| (s.trim().trim_start_matches("www.").to_ascii_lowercase(), selector.to_string())).filter(|(s, _)| !s.is_empty()).collect()
+    };
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.starts_with('!')).collect();
+    let cancelled: Vec<_> = lines.iter().flat_map(|l| split(l, "#@#")).collect();
+    let mut out: Vec<_> = lines.iter().filter(|l| !l.contains("#@#")).flat_map(|l| split(l, "##")).filter(|h| !cancelled.contains(h)).collect();
+    out.dedup();
+    out
 }
 
 fn cookie_minutes(v: &Value) -> Option<u64> {
@@ -71,6 +105,16 @@ fn load_privacy(p: &Value) -> Option<crate::privacy::Privacy> {
 impl Config {
     pub fn filtering_active(&self) -> bool {
         self.protection_enabled && now_ms() >= self.paused_until
+    }
+
+    /// Is AdHush hiding from the site at `page_host`?
+    pub fn hides_from(&self, page_host: &str) -> bool {
+        self.hide_from_sites || self.hide_sites.iter().any(|d| page_host == d || page_host.ends_with(&format!(".{d}")))
+    }
+
+    /// The user's own hidden elements for a page's host (subdomains included).
+    pub fn hides_for(&self, host: &str) -> Vec<String> {
+        self.user_hides.iter().filter(|(d, _)| host == d || host.ends_with(&format!(".{d}"))).map(|(_, s)| s.clone()).collect()
     }
 
     pub fn is_excluded(&self, host: &str) -> bool {
@@ -140,9 +184,19 @@ pub fn load_config(data_dir: &Path) -> Result<Config> {
     };
     let port = |v: &Value, default: u16| v.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).unwrap_or(default);
     let dpi = &s["privacy"]["antiDpi"];
+    let hide_from_sites = flag(&h["hideFromSites"], false);
+    let user_hides = if flag(&s["filtering"]["userRulesEnabled"], true) {
+        parse_user_hides(s["filtering"]["userRules"].as_str().unwrap_or(""))
+    } else {
+        Vec::new()
+    };
     Ok(Config {
+        hide_from_sites,
+        user_hides,
         bypass_apps: exe_list(&s["apps"]["bypass"]),
         no_https_apps: exe_list(&s["apps"]["noHttps"]),
+        hide_sites: domains(&h["hideSites"]),
+        privacy_hidden: load_privacy(&s["privacy"]).map(|p| p.without_tells()),
         privacy: load_privacy(&s["privacy"]),
         anti_dpi: flag(&s["privacy"]["enabled"], false) && flag(&dpi["enabled"], false),
         anti_dpi_tls_fragment: dpi["tlsFragment"].as_u64().unwrap_or(1) as usize,
@@ -197,4 +251,30 @@ pub fn load(data_dir: &Path) -> Result<Loaded> {
     };
     let allowlist = if flag(&filtering["allowlist"]["enabled"], true) { domains(&filtering["allowlist"]["domains"]) } else { Vec::new() };
     Ok(Loaded { config, lists, user_rules, allowlist, resources: load_resources(data_dir) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hiding_can_cover_every_site_or_some() {
+        let mut cfg = Config { hide_sites: vec!["site.org".into()], ..Default::default() };
+        assert!(cfg.hides_from("site.org") && cfg.hides_from("www.site.org"));
+        assert!(!cfg.hides_from("notsite.org") && !cfg.hides_from(""));
+        cfg.hide_from_sites = true;
+        assert!(cfg.hides_from("other.org"));
+    }
+
+    #[test]
+    fn user_hides_are_plain_site_rules_only() {
+        let text = "! note\nsite.org##.promo > div\nwww.a.com,b.com##[id=\"x\"]\n##.generic\n||ads.com^\nsite.org##+js(set, a, 1)\n\
+                    site.org##div:has-text(Ad)\nsite.org##.gone\nsite.org#@#.gone\nsite.org#$#.x { color: red }";
+        let cfg = Config { user_hides: parse_user_hides(text), ..Default::default() };
+        assert_eq!(cfg.hides_for("site.org"), vec![".promo > div"]);
+        assert_eq!(cfg.hides_for("shop.site.org"), vec![".promo > div"], "subdomains too");
+        assert_eq!(cfg.hides_for("a.com"), vec!["[id=\"x\"]"], "www. in a rule covers the bare site");
+        assert_eq!(cfg.hides_for("b.com").len(), 1);
+        assert!(cfg.hides_for("notsite.org").is_empty());
+    }
 }

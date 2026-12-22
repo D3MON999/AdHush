@@ -59,6 +59,7 @@ Type: filesandordirs; Name: "{commonappdata}\AdHush"
 ; Anything created after install (driver leftovers, staged updates, logs) so nothing is left behind.
 Type: filesandordirs; Name: "{app}"
 Type: files; Name: "{app}\host\com.adhush.host.json"
+Type: files; Name: "{app}\host\com.adhush.host.firefox.json"
 
 [Code]
 function TaskSwitches(Param: String): String;

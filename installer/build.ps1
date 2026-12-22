@@ -50,6 +50,8 @@ Copy-Item (Join-Path $root 'service\target\release\adhush-service.exe') $stage
 # Browser extension + native host
 Copy-Item (Join-Path $root 'host\host.mjs'), (Join-Path $root 'host\adhush-host.cmd') (Join-Path $stage 'host')
 Copy-Item -Recurse (Join-Path $root 'extension\*') (Join-Path $stage 'extension')
+& node (Join-Path $root 'scripts\firefox-extension.mjs') (Join-Path $stage 'extension-firefox')
+if ($LASTEXITCODE) { throw 'building the Firefox extension failed' }
 
 # Setup helpers
 Copy-Item (Join-Path $root 'scripts\set-system-dns.ps1'), (Join-Path $root 'scripts\restore-system-dns.ps1'), (Join-Path $root 'scripts\restore-internet.ps1'), (Join-Path $root 'scripts\restore-internet.cmd') (Join-Path $stage 'scripts')
@@ -92,6 +94,11 @@ try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $entry, 'Optimal')
     }
 } finally { $zip.Dispose() }
+
+# The Firefox extension, ready to submit to addons.mozilla.org for signing.
+$ffZip = Join-Path $PSScriptRoot "output\AdHush-Assistant-Firefox-$version.zip"
+if (Test-Path $ffZip) { Remove-Item $ffZip }
+[IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $stage 'extension-firefox'), $ffZip)
 Write-Host ("source archive: {0} files, {1:N1} MB" -f $files.Count, ((Get-Item $srcZip).Length / 1MB))
 if (Test-Path (Join-Path $root 'keys\update-signing.pem')) {
     & node (Join-Path $root 'scripts\release.mjs') sign --setup $setupExe --notes $Notes

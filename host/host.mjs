@@ -36,12 +36,34 @@ export function isAllowlisted(domains, host) {
 // host##<css selector>; `##+js(...)` scriptlets and `##^` HTML filters are refused.
 const SELECTOR_RULE = /^[a-z0-9.-]+##(?![+^])[^\n\r]{1,500}$/i;
 
+// The user's own `site##selector` rules, for the extension to apply where the web filter can't.
+export function siteHides(text) {
+  const hides = {};
+  const parse = (line, marker) => {
+    const at = line.indexOf(marker);
+    const selector = at > 0 ? line.slice(at + marker.length).trim() : '';
+    if (!selector || /^[+^]/.test(selector) || /[{}<]/.test(selector) || /[~*/\s#]/.test(line.slice(0, at))) return [];
+    return line.slice(0, at).split(',').map((d) => [normalizeHost(d), selector]).filter(([d]) => d);
+  };
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('!'));
+  const cancelled = new Set(lines.flatMap((l) => parse(l, '#@#')).map((h) => h.join('##')));
+  for (const [host, selector] of lines.filter((l) => !l.includes('#@#')).flatMap((l) => parse(l, '##'))) {
+    if (!cancelled.has(`${host}##${selector}`) && !hides[host]?.includes(selector)) (hides[host] ||= []).push(selector);
+  }
+  return hides;
+}
+
 export async function handle(msg, call) {
   switch (msg?.cmd) {
     case 'site': {
-      const [status, list] = await Promise.all([call('GET', '/api/status'), call('GET', '/api/lists/allowlist')]);
+      const [status, list, hide, rules] = await Promise.all([call('GET', '/api/status'), call('GET', '/api/lists/allowlist'), call('GET', '/api/sites/hide'), call('GET', '/api/rules')]);
       const host = normalizeHost(msg.host);
-      return { ok: true, protection: status.protection, allowlisted: !!host && list.enabled && isAllowlisted(list.domains, host) };
+      const covers = (d) => !!host && (host === d || host.endsWith('.' + d));
+      return {
+        ok: true, protection: status.protection, allowlisted: !!host && list.enabled && isAllowlisted(list.domains, host),
+        hiding: { ready: hide.ready, everywhere: hide.all, here: hide.sites.some(covers) },
+        elements: rules.enabled ? Object.entries(siteHides(rules.text)).filter(([d]) => covers(d)).flatMap(([site, list2]) => list2.map((selector) => ({ site, selector }))) : [],
+      };
     }
     case 'allow': {
       const host = normalizeHost(msg.host);
@@ -65,6 +87,28 @@ export async function handle(msg, call) {
       if (!SELECTOR_RULE.test(rule)) throw new Error('only cosmetic rules (host##selector) can be added from the browser');
       await call('POST', '/api/rules/add', { rule });
       return { ok: true };
+    }
+    case 'hides': {
+      // Nothing to hide while protection is off, or on sites where AdHush is switched off.
+      const [status, rules, list] = await Promise.all([call('GET', '/api/status'), call('GET', '/api/rules'), call('GET', '/api/lists/allowlist')]);
+      const hides = status.protection.active && rules.enabled ? siteHides(rules.text) : {};
+      return { ok: true, hides, off: list.enabled ? list.domains.filter((d) => d.enabled !== false).map((d) => d.name) : [] };
+    }
+    case 'unhide': {
+      // Undo one blocked element.
+      await call('POST', '/api/rules/remove-hide', { host: normalizeHost(msg.host), selector: String(msg.selector || '') });
+      return { ok: true };
+    }
+    case 'detected': {
+      // "This site detected AdHush": hide from just this site.
+      await call('POST', '/api/sites/hide', { host: normalizeHost(msg.host), hide: msg.hide !== false });
+      return { ok: true };
+    }
+    case 'report': {
+      const host = normalizeHost(msg.host);
+      if (!/^[a-z0-9.-]+\.[a-z0-9-]+$/.test(host)) throw new Error('invalid host');
+      if (Array.isArray(msg.hosts)) await call('POST', '/api/sites/seen', { host, hosts: msg.hosts });
+      return { ok: true, url: `${call.base}/#/report?site=${encodeURIComponent(host)}` };
     }
     case 'broken': {
       // "This site isn't working": allowlist + never decrypt, in one step (see src/sites.js).

@@ -14,7 +14,7 @@ import { PRESETS, URL_TRACKING_FILTER_ID } from '../privacy.js';
 import { appState, appPatch } from '../apps.js';
 import { collectDiagnostics } from '../diagnostics.js';
 import { makeBackup, restoreBackup } from '../backup.js';
-import { siteHost, brokenSitePatch } from '../sites.js';
+import { brokenSitePatch, hideSitePatch, removeHide, siteHost, siteReport } from '../sites.js';
 import { installCertificate } from '../certsetup.js';
 import { runSelfTest } from '../selftest.js';
 import { logger } from '../log.js';
@@ -70,6 +70,7 @@ export class ApiServer {
   }
 
   buildRoutes() {
+    this.seen = new Map();
     const app = this.app;
     const S = () => app.settings.get();
     const listKey = (t) => {
@@ -95,7 +96,45 @@ export class ApiServer {
       ['POST', '/api/sites/broken', (b) => {
         const host = siteHost(b.host);
         app.settings.update(brokenSitePatch(S(), host, b.broken !== false));
+        if (b.broken !== false) app.refreshListsFor(host);
         return { host, broken: b.broken !== false, sites: S().filtering.brokenSites };
+      }],
+      // Hiding AdHush on single sites. ready: false means web filtering or its ad lists are off.
+      ['GET', '/api/sites/hide', () => ({ all: S().https.hideFromSites, sites: S().https.hideSites, ready: app.canHide() })],
+      ['POST', '/api/sites/hide', (b) => {
+        const host = siteHost(b.host);
+        app.settings.update(hideSitePatch(S(), host, b.hide !== false));
+        if (b.hide !== false) app.refreshListsFor(host);
+        return { host, sites: S().https.hideSites };
+      }],
+      // Undo one element blocked with the picker.
+      ['POST', '/api/rules/remove-hide', (b) => {
+        app.settings.update({ filtering: { userRules: removeHide(S().filtering.userRules, String(b.host), String(b.selector)) } });
+        return { ok: true };
+      }],
+      // Addresses the browser extension saw a site's pages contact: DNS alone can't tell who asked.
+      // Kept in memory only, for the report below.
+      ['POST', '/api/sites/seen', (b) => {
+        const host = siteHost(b.host);
+        const hosts = (Array.isArray(b.hosts) ? b.hosts : []).map(String).filter((h) => /^[a-z0-9.-]{1,253}$/.test(h)).slice(0, 300);
+        this.seen.delete(host);
+        this.seen.set(host, hosts);
+        if (this.seen.size > 50) this.seen.delete(this.seen.keys().next().value);
+        return { ok: true };
+      }],
+      ['GET', '/api/sites/report', async (b, p, q) => {
+        const host = siteHost(q.get('host'));
+        const items = app.core.child ? JSON.parse(await app.core.call('GET', `/log?limit=2000&page=${host}`)).items : [];
+        const lists = app.listsOf(items.map((e) => e.rule));
+        const check = (name) => {
+          const r = app.engine.match(name);
+          return { name, action: r.action, rule: r.rule?.text || null, filterName: r.rule ? app.filterName(r.rule.filterId) : null };
+        };
+        return {
+          ...siteReport({ host, items, dns: this.seen.get(host) || [], listOf: (r) => lists.get(r) || null, check }),
+          fromExtension: this.seen.has(host), webFiltering: S().https.enabled,
+          elements: S().filtering.userRules.split(/\r?\n/).filter((l) => l.includes('##') && !l.startsWith('!') && l.split('##')[0].split(',').some((d) => { const x = d.trim().replace(/^www\./, ''); return x && (host === x || host.endsWith('.' + x)); })),
+        };
       }],
       ['GET', '/api/diagnostics', () => ({
         [RAW]: true, type: 'application/zip', body: collectDiagnostics(app),

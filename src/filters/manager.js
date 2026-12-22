@@ -234,9 +234,10 @@ export class FilterManager extends EventEmitter {
     return now - (f.lastCheck || 0) >= interval;
   }
 
-  async updateAll({ force = false, ids = null } = {}) {
+  // now: check lists that aren't due yet as well, but still download only what changed.
+  async updateAll({ force = false, ids = null, now = false } = {}) {
     if (this.updating) return this.updating;
-    const targets = this.filters.filter((f) => (ids ? ids.includes(f.id) : f.enabled) && (force || this.isDue(f)));
+    const targets = this.filters.filter((f) => (ids ? ids.includes(f.id) : f.enabled) && (force || now || this.isDue(f)));
     this.updating = (async () => {
       const results = await mapLimit(targets, 4, async (f) => {
         try {

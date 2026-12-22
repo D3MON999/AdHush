@@ -20,6 +20,7 @@ import { AppCatalog } from './apps.js';
 import { UserscriptManager } from './userscripts.js';
 import { Notifications } from './notifications.js';
 import { secureDnsRules, SELFTEST_RULE } from './browserguard.js';
+import { checkedHostRules, hidingFromSites } from './hide.js';
 import { runSelfTest } from './selftest.js';
 import { logger } from './log.js';
 
@@ -33,6 +34,8 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Unpacked browser extension: <install dir>\extension next to app\, or <repo>\extension.
 const EXTENSION_DIR = [path.join(ROOT, '..', 'extension'), path.join(ROOT, 'extension')]
   .find((d) => fs.existsSync(path.join(d, 'manifest.json'))) || null;
+// The same extension packaged for Firefox (scripts/firefox-extension.mjs).
+const FIREFOX_DIR = [path.join(ROOT, '..', 'extension-firefox')].find((d) => fs.existsSync(path.join(d, 'manifest.json'))) || null;
 
 export const SPECIAL_FILTERS = {
   [-1]: 'User rules',
@@ -41,6 +44,7 @@ export const SPECIAL_FILTERS = {
   [-4]: 'Safe search',
   [-5]: 'Browser guard',
   [-6]: 'AdHush self-test',
+  [-7]: 'Hide from websites',
 };
 
 export function normalizeDomain(input) {
@@ -121,7 +125,55 @@ export class App {
     if (s.parental.enabled && s.parental.safeSearch) sources.push({ filterId: -4, text: safeSearchRules() });
     if (s.system.stopSecureDns) sources.push({ filterId: -5, text: secureDnsRules() });
     sources.push({ filterId: -6, text: SELFTEST_RULE });
+    if (this.hiding()) sources.push({ filterId: -7, text: checkedHostRules() });
     return sources;
+  }
+
+  // A site was reported as broken or as detecting AdHush: its fix is often already in the newest lists,
+  // so fetch them now instead of at the next scheduled check. At most every 15 minutes.
+  async refreshListsFor(host) {
+    const now = Date.now();
+    if (now - (this.reportedAt || 0) < 15 * 60 * 1000) return;
+    this.reportedAt = now;
+    this.refreshingFor = host;
+    try {
+      const updated = (await this.filters.updateAll({ now: true })).filter((r) => r.status === 'updated');
+      log.info(`lists checked after a report for ${host}: ${updated.length} updated`);
+      if (updated.length) this.notifications.push('info', 'Newer filter lists installed', `They may already fix ${host}. Reload it, or turn AdHush back on there, to try.`);
+    } catch (e) {
+      log.warn(`checking lists for ${host} failed: ${e.message}`);
+    } finally {
+      this.refreshingFor = null;
+    }
+  }
+
+  // Names of the web lists each of these rules is in.
+  listsOf(rules) {
+    const found = new Map();
+    const wanted = new Set(rules.filter(Boolean));
+    const look = (text, name) => {
+      for (const line of text.split('\n')) {
+        const l = line.trim();
+        if (wanted.has(l) && !found.has(l)) found.set(l, name);
+      }
+    };
+    look(this.settings.get().filtering.userRules, SPECIAL_FILTERS[-1]);
+    for (const f of this.filters.filters) if (f.enabled && f.scope === 'content' && found.size < wanted.size) look(this.filters.readText(f.id), f.name);
+    return found;
+  }
+
+  webListIds() {
+    return this.filters.filters.filter((f) => f.enabled && f.scope === 'content').map((f) => f.id);
+  }
+
+  hiding() {
+    return hidingFromSites(this.settings.get(), this.webListIds());
+  }
+
+  // Would hiding work if it were switched on?
+  canHide() {
+    const s = this.settings.get();
+    return hidingFromSites({ https: { ...s.https, hideFromSites: true } }, this.webListIds());
   }
 
   // Everything the DNS engine is built from, so an unrelated change (a web-filtering list, say)
@@ -129,7 +181,7 @@ export class App {
   dnsInputsKey() {
     const s = this.settings.get();
     const lists = this.filters.activeFilters().map((f) => [f.id, f.changedAt || f.lastUpdate || 0]);
-    return JSON.stringify([lists, s.filtering, s.parental, s.security, s.system.stopSecureDns]);
+    return JSON.stringify([lists, s.filtering, s.parental, s.security, s.system.stopSecureDns, this.hiding()]);
   }
 
   rebuildEngine() {
@@ -157,7 +209,7 @@ export class App {
       Object.assign(this.cache, { size: s.dns.cache.size, minTtl: s.dns.cache.minTtl, maxTtl: s.dns.cache.maxTtl });
       this.cache.clear();
     }
-    if (sections.some((k) => ['filtering', 'parental', 'security', 'system'].includes(k))) this.scheduleRebuild();
+    if (sections.some((k) => ['filtering', 'parental', 'security', 'system', 'https'].includes(k))) this.scheduleRebuild();
     if (sections.includes('queryLog')) this.queryLog.resize(s.queryLog.size);
     if (sections.includes('stats')) this.stats.retentionDays = s.stats.retentionDays;
     if (sections.includes('protection')) {
@@ -165,7 +217,8 @@ export class App {
       this.schedulePauseEnd();
     }
     if (sections.includes('https')) this.core.sync();
-    if (sections.some((k) => ['filtering', 'parental', 'security', 'protection', 'https', 'privacy', 'apps', 'extensions'].includes(k))) this.core.scheduleReload();
+    if (sections.some((k) => ['filtering', 'protection', 'https', 'privacy', 'apps'].includes(k))) this.core.pushConfig();
+    if (sections.some((k) => ['filtering', 'parental', 'security', 'extensions'].includes(k))) this.core.scheduleReload();
     if (sections.includes('privacy') || sections.includes('system')) this.windowsPrivacy.sync(this.windowsWanted());
     if (sections.includes('system')) this.checkNetworks();
   }
@@ -200,7 +253,7 @@ export class App {
     this.filters.on('updated', (results) => {
       const updated = results.filter((r) => r.status === 'updated');
       const failed = results.filter((r) => r.status === 'failed');
-      if (updated.length) this.notifications.push('info', 'Filters updated', `${updated.length} filter list${updated.length > 1 ? 's' : ''} updated: ${updated.slice(0, 3).map((r) => r.name).join(', ')}${updated.length > 3 ? '…' : ''}`);
+      if (updated.length && !this.refreshingFor) this.notifications.push('info', 'Filters updated', `${updated.length} filter list${updated.length > 1 ? 's' : ''} updated: ${updated.slice(0, 3).map((r) => r.name).join(', ')}${updated.length > 3 ? '…' : ''}`);
       if (failed.length) this.notifications.push('warning', 'Filter update failed', failed.slice(0, 3).map((r) => `${r.name}: ${r.error}`).join('\n'));
     });
     this.schedulePauseEnd();
@@ -406,6 +459,7 @@ export class App {
       // Written by setup after it trusts this PC's root certificate; web filtering is unsafe without it.
       caInstalled: fs.existsSync(path.join(this.dataDir, 'ca', 'installed-thumbprint')),
       extensionDir: EXTENSION_DIR,
+      firefoxExtensionDir: FIREFOX_DIR,
       systemDns: this.systemDnsState(),
       updates: this.updateState(),
       dataDir: this.dataDir,

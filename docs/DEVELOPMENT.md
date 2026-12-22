@@ -132,7 +132,10 @@ On top of adblock-rust, AdHush understands:
   Then rebuild the core. The running service never downloads or executes this code itself.
 - Privileged `trusted-*` scriptlets are only allowed from built-in lists and your user rules, never from custom lists you add.
 - Procedural cosmetic filters (`:has-text`, `:upward`, `:xpath`, `:matches-css`, `:matches-attr`, `:min-text-length`) and actions (`:remove()`, `:style()`, `:remove-attr()`, `:remove-class()`) run in a small injected runtime.
-- That runtime also keeps generic element hiding working for content added after the page loads, by asking the proxy (via the same-origin `/__adhush__/cosmetic` endpoint) for selectors.
+- That runtime also keeps generic element hiding working for content added after the page loads, by asking the proxy (via a same-origin address that is random on every start) for selectors.
+- Nothing injected into a page may contain the product's name: websites look for it. A test in `html.rs` checks the runtime.
+- **Hide AdHush from websites** (`https.hideFromSites`): blocked requests get an empty answer or a stand-in script, noticeable privacy options are skipped, empty bait boxes stay visible, and the ad addresses in `src/hide.js` pass DNS so the web filter can answer them.
+- Elements blocked with the picker are ordinary user rules. The core also reads them straight from `settings.json` (`POST /config`, no rebuild), and the extension applies them itself on pages the web filter doesn't touch.
 - A browser-like TLS fingerprint.
 
 ## Architecture
@@ -163,7 +166,7 @@ core/                  Rust HTTPS filter (adhush-core.exe), WinDivert driver mod
 tray/                  Rust tray app (adhush-tray.exe): shield icon, menu, WebView2 window, toasts
 service/               Rust Windows service wrapper (adhush-service.exe) supervising Node in a job object
 host/                  native messaging host for the browser extension (com.adhush.host)
-extension/             "AdHush Assistant" MV3 extension (Chrome, Edge, Brave)
+extension/             "AdHush Assistant" MV3 extension (Chrome, Edge, Brave; scripts/firefox-extension.mjs makes the Firefox package)
 installer/             Inno Setup script, post-install / pre-uninstall scripts, build.ps1
 ```
 

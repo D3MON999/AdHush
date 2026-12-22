@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { App } from '../src/app.js';
 import { describeExit } from '../src/core.js';
+import { FIREFOX_ID, firefoxManifest } from '../scripts/firefox-extension.mjs';
+import { CHECKED_HOSTS } from '../src/hide.js';
+import { siteHides, handle } from '../host/host.mjs';
 import { UserscriptManager } from '../src/userscripts.js';
 
 function makeApp(t) {
@@ -163,4 +166,75 @@ test('a new log file starts with a UTF-8 byte order mark', async (t) => {
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
   assert.ok(bytes.toString('utf8').includes('uBlock filters – Annoyances'));
   configureLogger({});
+});
+
+test('on/off, blocked elements and sites reach the web filter without a rebuild', async (t) => {
+  const app = makeApp(t);
+  const calls = fakeCore(app);
+  app.settings.on('change', (sections) => app.onSettingsChange(sections));
+  app.settings.update({ protection: { enabled: false } });
+  await wait(5);
+  assert.deepEqual(calls, ['POST /config']);
+  await app.core.reloadNow();
+  assert.deepEqual(calls, ['POST /config'], 'switching protection does not rebuild the rules');
+  app.settings.update({ filtering: { userRules: 'site.org##.promo' } });
+  await wait(5);
+  assert.equal(calls.length, 2, 'a blocked element is handed over at once');
+  await app.core.reloadNow();
+  assert.deepEqual(calls.slice(2), ['POST /reload', 'POST /config']);
+  clearTimeout(app.core.reloadTimer);
+  clearTimeout(app.rebuildTimer);
+});
+
+test('hiding from websites leaves ad-check addresses to the web filter, but never beats the user', (t) => {
+  const app = makeApp(t);
+  const host = CHECKED_HOSTS[0];
+  app.buildSources = ((original) => () => [{ filterId: 1, text: `||${host}^\n||doubleclick.net^` }, ...original.call(app)])(app.buildSources);
+  const action = (name) => { app.rebuildEngine(); return app.engine.match(name).action; };
+  const web = app.filters.filters.find((f) => f.id === 100);
+  web.enabled = true;
+  assert.equal(action(host), 'block');
+  app.settings.update({ https: { hideFromSites: true } });
+  assert.equal(action(host), 'block', 'web filtering is off: DNS keeps blocking');
+  app.settings.update({ https: { enabled: true } });
+  assert.equal(action(host), 'allow');
+  assert.equal(action('evil.doubleclick.net'), 'block', 'only the listed addresses');
+  app.settings.update({ filtering: { blocklist: { domains: [{ name: host, enabled: true }] } } });
+  assert.equal(action(host), 'block', 'the user\'s blocklist wins');
+  app.settings.update({ filtering: { blocklist: { domains: [] } } });
+  for (const f of app.filters.filters) if (f.scope === 'content') f.enabled = false;
+  assert.equal(action(host), 'block', 'no web ad list to take over');
+});
+
+test('extension gets the user\'s blocked elements, and none while protection is off', async () => {
+  const text = '! note\nsite.org##.promo > div\nwww.a.com,b.com##[id="x"]\n##.generic\n||ads.com^\nsite.org##+js(set, a, 1)\nsite.org##.gone\nsite.org#@#.gone';
+  assert.deepEqual(siteHides(text), { 'site.org': ['.promo > div'], 'a.com': ['[id="x"]'], 'b.com': ['[id="x"]'] });
+  let active = true;
+  const call = async (_m, p) => ({ '/api/status': { protection: { active } }, '/api/rules': { enabled: true, text }, '/api/lists/allowlist': { enabled: true, domains: [{ name: 'off.org', enabled: true }] } })[p];
+  const on = await handle({ cmd: 'hides' }, call);
+  assert.equal(Object.keys(on.hides).length, 3);
+  assert.deepEqual(on.off, ['off.org']);
+  active = false;
+  assert.deepEqual((await handle({ cmd: 'hides' }, call)).hides, {});
+});
+
+test('reporting a site checks the lists at once, but not again and again', async (t) => {
+  const app = makeApp(t);
+  const asked = [];
+  app.filters.updateAll = async (o) => { asked.push(o); return [{ name: 'EasyList', status: 'updated' }]; };
+  await app.refreshListsFor('site.org');
+  await app.refreshListsFor('other.org');
+  assert.deepEqual(asked, [{ now: true }]);
+  assert.ok(app.notifications.since(0).items.some((n) => n.title === 'Newer filter lists installed'));
+});
+
+test('Firefox extension: right manifest, and setup lets the same ID in', () => {
+  const chrome = JSON.parse(fs.readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  const ff = firefoxManifest(chrome);
+  assert.equal(ff.version, chrome.version);
+  assert.ok(!ff.key && !ff.background.service_worker);
+  assert.deepEqual(ff.background.scripts, ['background.js']);
+  assert.equal(ff.browser_specific_settings.gecko.id, FIREFOX_ID);
+  const setup = fs.readFileSync(new URL('../installer/post-install.ps1', import.meta.url), 'utf8');
+  assert.ok(setup.includes(`allowed_extensions = @('${FIREFOX_ID}')`));
 });

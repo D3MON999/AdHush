@@ -181,14 +181,22 @@ export class CoreProcess {
     return text;
   }
 
-  // A fingerprint of everything adhush-core reads when it (re)loads: the settings it uses, the
-  // web-filtering lists (by when their text last changed) and the userscripts.
+  // Hands the core changed settings straight away (on/off, sites, privacy, blocked elements). Takes
+  // milliseconds; rebuilding the rules takes seconds and is only needed for what inputsKey covers.
+  async pushConfig() {
+    if (!this.child) return;
+    // A core that is still starting reads the settings itself.
+    await this.call('POST', '/config').catch((e) => log.debug(`settings not handed over: ${e.message}`));
+  }
+
+  // A fingerprint of everything the core builds its rules from: the settings that matter for them,
+  // the web-filtering lists (by when their text last changed) and the userscripts.
   inputsKey() {
     const s = this.app.settings.get();
     const lists = (this.app.filters?.filters || [])
       .filter((f) => f.scope === 'content' && f.enabled)
       .map((f) => [f.id, f.group, f.changedAt || f.lastUpdate || 0]);
-    const settings = [s.https, s.apps, s.privacy, s.protection, s.extensions, s.api?.port, s.security?.enabled, s.parental?.enabled,
+    const settings = [s.extensions, s.api?.port, s.security?.enabled, s.parental?.enabled,
       s.filtering?.userRulesEnabled, s.filtering?.userRules, s.filtering?.allowlist];
     const scripts = this.app.userscripts?.items || [];
     return createHash('sha1').update(JSON.stringify([settings, lists, scripts])).digest('hex');
@@ -215,6 +223,7 @@ export class CoreProcess {
     try {
       await this.call('POST', '/reload');
       this.loadedKey = key;
+      await this.pushConfig(); // settings may have changed while it was rebuilding
     } catch (e) {
       log.warn(`reload failed: ${e.message}`);
     } finally {

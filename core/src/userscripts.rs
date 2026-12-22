@@ -339,10 +339,10 @@ impl UserScripts {
         out.push_str("(function(){\n");
         out.push_str(&format!("const __id={};const __values={};const __nonce={};const GM_info={};\n",
             serde_json::json!(s.id), Value::Object(values), serde_json::json!(nonce), info));
-        out.push_str(GM_API);
+        out.push_str(&GM_API.replace("/PRIVATE/", crate::proxy::private_prefix()));
         out.push_str("const __run=()=>{try{\n");
         out.push_str(&s.code);
-        out.push_str("\n}catch(e){console.error('[AdHush userscript '+GM_info.script.name+']',e)}};\n");
+        out.push_str("\n}catch(e){console.error('[userscript '+GM_info.script.name+']',e)}};\n");
         out.push_str(run);
         out.push_str("\n})();");
         out
@@ -388,7 +388,7 @@ impl UserScripts {
 }
 
 /// GM_* / GM.* API available inside every userscript wrapper.
-const GM_API: &str = r#"const __post=(p,b)=>fetch('/__adhush__/'+p+'/'+__id,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b),credentials:'omit'});
+const GM_API: &str = r#"const __post=(p,b)=>fetch('/PRIVATE/'+p+'/'+__id,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b),credentials:'omit'});
 const GM_getValue=(k,d)=>Object.prototype.hasOwnProperty.call(__values,k)?__values[k]:d;
 const GM_setValue=(k,v)=>{__values[k]=v;__post('gm',{op:'set',key:k,value:v}).catch(()=>{})};
 const GM_deleteValue=k=>{delete __values[k];__post('gm',{op:'delete',key:k}).catch(()=>{})};

@@ -1,13 +1,13 @@
-// AdHush in-page runtime. Injected (with a CSP nonce) into filtered HTML pages.
+// In-page runtime, injected (with a CSP nonce) into filtered HTML pages. Websites can read this
+// text, so it must not name the product (tested in html.rs).
 //  * applies procedural cosmetic filters (:has-text, :upward, :xpath, :matches-css, …) and
 //    action filters (:remove(), :style(), :remove-attr(), :remove-class()),
 //  * keeps generic element hiding working for content added after load by asking the proxy
 //    (same-origin endpoint) for selectors matching newly seen classes and ids.
-// `CFG` is replaced by the proxy: { p: [procedural filters], e: endpoint|null, n: nonce }.
+//  * keeps the elements the user blocked hidden, even if the page's own styles fight back.
+// `CFG` is replaced by the proxy: { p: [procedural filters], u: [user selectors], e: endpoint|null, n: nonce }.
 (function (cfg) {
   'use strict';
-  if (window.__adhushRuntime) return;
-  window.__adhushRuntime = true;
   const doc = document;
 
   const toRegex = (arg) => {
@@ -101,6 +101,14 @@
 
   const filters = (cfg.p || []).map((f) => { try { return typeof f === 'string' ? JSON.parse(f) : f; } catch { return null; } }).filter(Boolean);
   function applyProcedural() {
+    // Inline !important beats any stylesheet, and survives a page that rebuilds its <head>.
+    for (const sel of cfg.u || []) {
+      try {
+        for (const el of doc.querySelectorAll(sel)) {
+          if (el.style.getPropertyPriority('display') !== 'important' || el.style.display !== 'none') el.style.setProperty('display', 'none', 'important');
+        }
+      } catch { /* bad selector */ }
+    }
     for (const f of filters) {
       try { for (const el of select(f.selector)) act(el, f.action); } catch { /* bad filter */ }
     }
@@ -130,10 +138,9 @@
       const res = await fetch(`${cfg.e}?${q}`, { credentials: 'omit', cache: 'no-store' });
       const sel = await res.json();
       if (!Array.isArray(sel) || !sel.length) return;
-      if (!style) {
+      if (!style || !style.isConnected) {
         style = doc.createElement('style');
         style.setAttribute('nonce', cfg.n);
-        style.setAttribute('data-adhush', '');
         (doc.head || doc.documentElement).appendChild(style);
       }
       style.textContent += sel.map((s) => `${s}{display:none!important}`).join('\n');

@@ -106,6 +106,18 @@ fn set(h: &mut HeaderMap, name: &'static str, value: &str) {
 }
 
 impl Privacy {
+    /// The options left while hiding from websites: those a site can't notice. A made-up IP header,
+    /// missing referrers or browser features that vanish are exactly what bot checks look for.
+    pub fn without_tells(self) -> Self {
+        Self {
+            hide_search_queries: self.hide_search_queries,
+            strip_tracking_params: self.strip_tracking_params,
+            third_party_cookie_minutes: self.third_party_cookie_minutes,
+            first_party_cookie_minutes: self.first_party_cookie_minutes,
+            ..Default::default()
+        }
+    }
+
     fn cookie_minutes(&self, third_party: bool) -> Option<u64> {
         if third_party { self.third_party_cookie_minutes } else { self.first_party_cookie_minutes }
     }
@@ -236,6 +248,19 @@ mod tests {
     #[test]
     fn cookie_lifetime() {
         assert_eq!(limit_cookie_lifetime("id=1; Path=/; Expires=Wed, 21 Oct 2099 07:28:00 GMT; HttpOnly", 600), "id=1; Path=/; HttpOnly; Max-Age=600");
+    }
+
+    #[test]
+    fn hiding_sends_nothing_unusual() {
+        let p = Privacy { send_dnt: true, mask_ip: true, hide_user_agent: true, hide_referrer: true, remove_x_client_data: true,
+            block_webrtc: true, block_third_party_auth: true, disable_third_party_cache: true, strip_tracking_params: true, ..Default::default() }.without_tells();
+        let mut h = HeaderMap::new();
+        h.insert("referer", HeaderValue::from_static("https://site.org/page"));
+        h.insert("user-agent", HeaderValue::from_static("Real"));
+        let before = h.clone();
+        p.apply_request(&mut h, "cdn.net", true);
+        assert_eq!(h, before);
+        assert!(p.page_script().is_empty() && p.strip_tracking_params);
     }
 
     #[test]

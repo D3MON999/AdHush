@@ -63,6 +63,7 @@ function sw(id, checked, extra = '') {
   return `<label class="switch ${extra}"><input type="checkbox" id="${id}" ${checked ? 'checked' : ''}><span></span></label>`;
 }
 
+const POWER = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 6.8a8 8 0 1 0 11.4 0"/></svg>';
 const SHIELD = '<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 4 7v8c0 7.5 5.1 13.4 12 15 6.9-1.6 12-7.5 12-15V7z"/><path d="m11 16 3.5 3.5L21.5 12" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 // Settings > Appearance. "auto" follows Windows: Sand when light, Obsidian when dark.
@@ -135,14 +136,13 @@ views.home = async (params) => {
       </div>
       <div class="launch-grid">
         <div class="launch-main ${state}">
-          <div class="row launch-top"><span class="shield-mark">${SHIELD}</span><div class="spacer"></div>
-            <label class="switch big" title="Protection on/off"><input type="checkbox" id="prot" aria-label="Protection" ${p.enabled ? 'checked' : ''}><span></span></label></div>
+          <div class="row launch-top"><span class="shield-mark">${SHIELD}</span></div>
           <div class="spacer"></div>
           <div class="launch-title">${{ on: 'Protection is on', off: 'Protection is off', paused: 'Protection is paused' }[state]}</div>
-          <div class="launch-desc">Blocks ads, trackers, malware and phishing.</div>
+          <div class="launch-desc">${{ on: 'Blocks ads, trackers, malware and phishing.', off: 'Nothing is being blocked on this PC.', paused: `Nothing is blocked until ${until}.` }[state]}</div>
+          <button id="prot" class="power">${POWER}<span>${state === 'on' ? 'Turn off' : 'Turn on'}</span></button>
           <div class="row launch-actions">
             ${state === 'on' ? '<span class="pause-label">Pause for</span><button data-pause="5">5 min</button><button data-pause="30">30 min</button><button data-pause="60">1 h</button>' : ''}
-            ${state === 'paused' ? '<button id="resume">Resume now</button>' : ''}
           </div>
         </div>
         ${tile('filters', 'Filters', `${st.filters.enabled} lists active`)}
@@ -151,6 +151,18 @@ views.home = async (params) => {
         ${tile('log', 'Query log', 'Live requests from this PC')}
         ${tile('apps', 'Apps', 'Choose what gets filtered')}
         ${tile('browser', 'Browser extension', 'Block page elements')}
+      </div>
+      <div class="card hide-card">
+        <div class="toggle-row">${sw('hide', s.https.hideFromSites)}<div class="body"><div class="name">Hide AdHush from websites</div>
+          <div class="desc">For sites that say "turn off your ad blocker" or keep asking if you're a robot. Ads stay blocked, but sites get harmless stand-ins instead of errors.</div>
+          <details class="hint"><summary>What changes while this is on</summary>
+            <ul><li>Blocked requests get an empty answer instead of an error.</li>
+              <li>These tracking protection options are paused because sites can notice them: ${HIDE_PAUSES}.</li>
+              <li>A few Google and Amazon ad addresses are blocked in your browsers instead of for the whole PC, so some desktop apps may show ads.</li>
+              <li>Some empty ad boxes may stay visible.</li></ul></details>
+          ${s.https.hideFromSites ? '' : `<div class="row" style="margin-top:12px"><input type="text" id="hide-site" placeholder="Or only on one site: example.com" style="flex:1;min-width:200px" aria-label="Hide from this site only"><button id="hide-btn">Hide on this site</button></div>`}
+          ${s.https.hideSites.length ? `<div class="hint" style="margin-top:12px">${s.https.hideFromSites ? 'If you turn this off, AdHush stays hidden on' : 'Hidden on'}:</div><ul class="list">${s.https.hideSites.map((h) => `<li><span class="name">${esc(h)}</span><button class="small" data-unhide="${esc(h)}">Stop hiding</button></li>`).join('')}</ul>` : ''}
+          ${(s.https.hideFromSites || s.https.hideSites.length) && !s.https.enabled ? '<div class="err">This needs <a href="#/https">Web filtering</a>, which is off.</div>' : ''}</div></div>
       </div>
       <div class="panels">
         <div class="card panel"><div class="panel-head"><span>Last 24 hours</span><span>Blocked requests</span></div>
@@ -188,9 +200,9 @@ views.home = async (params) => {
         <div class="row"><input type="text" id="chk" placeholder="ads.example.com" style="flex:1"><button id="chk-btn">Check</button></div>
         <div id="chk-out" class="hint" style="margin-top:10px"></div>
       </div>`;
-    $('#prot').onchange = (e) => act(() => api('POST', '/api/protection', { enabled: e.target.checked }), e.target.checked ? 'Protection enabled' : 'Protection disabled').then(render).then(refreshSidebar);
+    $('#prot').onclick = () => act(() => api('POST', '/api/protection', { enabled: state !== 'on' }), state === 'on' ? 'Protection is off. Reload open pages to see them unfiltered.' : 'Protection is on. Reload open pages to clean them.').then(render).then(refreshSidebar);
+    $('#hide').onchange = (e) => act(() => api('PATCH', '/api/settings', { https: { hideFromSites: e.target.checked } }), e.target.checked ? 'AdHush is hidden from websites. Reload open pages.' : 'Saved').then(render);
     $$('[data-pause]').forEach((b) => (b.onclick = () => act(() => api('POST', '/api/protection/pause', { minutes: Number(b.dataset.pause) }), `Paused for ${b.dataset.pause} min`).then(render).then(refreshSidebar)));
-    if ($('#resume')) $('#resume').onclick = () => act(() => api('POST', '/api/protection', { enabled: true })).then(render).then(refreshSidebar);
     const check = async () => {
       const name = $('#chk').value.trim();
       if (!name) return;
@@ -210,6 +222,16 @@ views.home = async (params) => {
     $('#fix-btn').onclick = fix;
     $('#fix-site').onkeydown = (e) => e.key === 'Enter' && fix();
     $$('[data-unfix]').forEach((b) => (b.onclick = () => act(() => api('POST', '/api/sites/broken', { host: b.dataset.unfix, broken: false }), `AdHush is on again for ${b.dataset.unfix}`).then(render)));
+    const hideSite = () => {
+      const host = $('#hide-site').value.trim();
+      if (!host) return $('#hide-site').focus();
+      act(() => api('POST', '/api/sites/hide', { host, hide: true }), null).then((r) => { toast(`AdHush is now hidden from ${r.host}. Reload the page.`); return render(); }).catch(() => {});
+    };
+    if ($('#hide-btn')) {
+      $('#hide-btn').onclick = hideSite;
+      $('#hide-site').onkeydown = (e) => e.key === 'Enter' && hideSite();
+    }
+    $$('[data-unhide]').forEach((b) => (b.onclick = () => act(() => api('POST', '/api/sites/hide', { host: b.dataset.unhide, hide: false }), `No longer hidden from ${b.dataset.unhide}`).then(render)));
     if (focusFix) {
       focusFix = false;
       $('#fix-card').scrollIntoView({ block: 'center' });
@@ -217,8 +239,11 @@ views.home = async (params) => {
     }
   };
   await render();
-  every(10000, () => { if (!['chk', 'fix-site'].includes(document.activeElement?.id)) render().catch(() => {}); });
+  every(10000, () => { if (!['chk', 'fix-site', 'hide-site'].includes(document.activeElement?.id) && !$('.hide-card details[open]')) render().catch(() => {}); });
 };
+
+// Tracking protection options the web filter skips while hiding (Privacy::without_tells in the core).
+const HIDE_PAUSES = 'Do Not Track, hidden referrer, hidden User-Agent, masked IP, blocked browser features, third-party sign-in and cache blocking';
 
 // Regional lists for the languages this PC's browser window uses (navigator.languages follows the
 // Windows display and input languages), e.g. en-IN or hi -> IndianList.
@@ -501,6 +526,7 @@ views.privacy = async () => {
     view.innerHTML = `
       <h1>Tracking protection</h1><p class="sub">Stops websites and apps from following you around. These options work on traffic AdHush filters (turn on <a href="#/https">Web filtering</a>).</p>
       ${!st.enabled ? '<div class="card"><span class="err">Web filtering is off, so tracking protection is not active yet.</span></div>' : ''}
+      ${s.https.hideFromSites ? `<div class="card notice"><strong>Some options are paused.</strong> "Hide AdHush from websites" is on, so these don't apply: ${HIDE_PAUSES}. Change it on the <a href="#/home">Overview page</a>.</div>` : ''}
       <div class="card hero ${p.enabled ? 'on' : 'off'}"><div class="shield">${SHIELD}</div>
         <div><div class="title">Tracking protection is ${p.enabled ? 'on' : 'off'}</div><div class="hint">Level: ${esc(p.preset)}</div></div>
         <div class="spacer"></div>${sw('pv-on', p.enabled, 'big')}</div>
@@ -718,7 +744,7 @@ views.lists = async (params) => {
 views.log = async () => {
   let paused = false;
   view.innerHTML = `
-    <h1>Query log</h1><p class="sub">Live DNS requests from this computer (most recent first).</p>
+    <h1>Query log</h1><p class="sub">Live DNS requests from this computer (most recent first). To see what was blocked on one website, open its <a href="#/report">site report</a>.</p>
     <div class="card">
       <div class="row" style="margin-bottom:12px">
         <input type="search" id="q" placeholder="Search domain, client or rule" style="flex:1;min-width:200px">
@@ -750,6 +776,46 @@ views.log = async () => {
   $('#clear').onclick = () => act(() => api('DELETE', '/api/log'), 'Log cleared').then(load);
   await load();
   every(2000, () => load().catch(() => {}));
+};
+
+// What was blocked on one site, and the rule and list behind each. Opened from the extension or typed in.
+views.report = async (params) => {
+  const site = params.get('site') || '';
+  const render = async () => {
+    const r = site ? await api('GET', `/api/sites/report?host=${encodeURIComponent(site)}`) : null;
+    const lists = r ? new Set([...r.web, ...r.dns].map((x) => x.list).filter(Boolean)) : new Set();
+    const total = r ? r.web.reduce((n, g) => n + g.count, 0) : 0;
+    const allow = (host) => `<button class="small" data-allow="${esc(host)}">Allow</button>`;
+    const rule = (x) => `<td class="mono rule-cell">${esc(x.rule || 'Unknown rule')}<div class="hint">${esc(x.list || '')}</div></td>`;
+    view.innerHTML = `
+      <h1>Site report</h1><p class="sub">What AdHush blocked on one website, and why.</p>
+      <div class="card"><div class="row"><input type="text" id="rp-site" value="${esc(site)}" placeholder="example.com" style="flex:1;min-width:220px" aria-label="Website address"><button id="rp-go" class="primary">Show report</button></div></div>
+      ${!r ? '' : `
+      <div class="tiles">
+        <div class="tile"><div class="v">${fmt(total)}</div><div class="l">Blocked in the page</div></div>
+        <div class="tile"><div class="v">${fmt(r.dns.length)}</div><div class="l">Addresses blocked for the whole PC</div></div>
+        <div class="tile"><div class="v">${fmt(r.elements.length)}</div><div class="l">Elements you blocked</div></div>
+        <div class="tile"><div class="v">${fmt(lists.size)}</div><div class="l">Lists involved</div></div>
+      </div>
+      <div class="card"><h2>Blocked in the page</h2>
+        ${r.web.length ? `<table><thead><tr><th>Address</th><th>Rule and list</th><th>Type</th><th class="num">Times</th><th></th></tr></thead><tbody>
+          ${r.web.map((g) => `<tr><td class="mono" title="${esc(g.example)}">${esc(g.host)}</td>${rule(g)}<td>${esc(g.types.join(', '))}</td><td class="num">${fmt(g.count)}</td><td>${allow(g.host)}</td></tr>`).join('')}</tbody></table>`
+        : `<div class="empty">${r.webFiltering ? 'Nothing recorded. Open or reload the site, then refresh this report.' : 'Web filtering is off, so nothing is blocked inside pages.'}</div>`}
+        <p class="hint" style="margin-bottom:0">Covers recent requests since AdHush started. Anything loaded inside an embedded frame is listed under the frame's own site.</p></div>
+      <div class="card"><h2>Blocked for the whole PC</h2>
+        ${r.dns.length ? `<table><thead><tr><th>Address</th><th>Rule and list</th><th></th></tr></thead><tbody>${r.dns.map((d) => `<tr><td class="mono">${esc(d.host)}</td>${rule(d)}<td>${allow(d.host)}</td></tr>`).join('')}</tbody></table>`
+        : `<div class="empty">${r.fromExtension ? 'None of the addresses this site contacted.' : 'Open this report from the browser extension to include these: only the browser knows which site asked.'}</div>`}</div>
+      ${r.elements.length ? `<div class="card"><h2>Elements you blocked</h2><ul class="list">${r.elements.map((e) => `<li><span class="name mono">${esc(e)}</span></li>`).join('')}</ul><p class="hint" style="margin-bottom:0">Undo them from the browser extension, or in <a href="#/rules">User rules</a>.</p></div>` : ''}`}`;
+    const go = () => {
+      const v = $('#rp-site').value.trim();
+      if (v === site) render();
+      else location.hash = `#/report?site=${encodeURIComponent(v)}`;
+    };
+    $('#rp-go').onclick = go;
+    $('#rp-site').onkeydown = (e) => e.key === 'Enter' && go();
+    $$('[data-allow]').forEach((b) => (b.onclick = () => act(() => api('POST', '/api/rules/add', { rule: `@@||${b.dataset.allow}^` }), `${b.dataset.allow} is now allowed on every site`).then(() => { b.disabled = true; b.textContent = 'Allowed'; })));
+  };
+  await render();
 };
 
 views.stats = async (params) => {
@@ -827,21 +893,28 @@ views.check = async () => {
 views.browser = async () => {
   const st = await api('GET', '/api/status');
   view.innerHTML = `
-    <h1>Browser extension</h1><p class="sub">AdHush Assistant adds AdHush controls to Chrome, Edge and Brave. It's optional: ad blocking works without it.</p>
+    <h1>Browser extension</h1><p class="sub">AdHush Assistant adds AdHush controls to Chrome, Edge and Brave, with a trial version for Firefox. It's optional: ad blocking works without it.</p>
     <div class="grid">
       <div class="card"><h2>What it adds</h2>
         <ul class="list feature-list">
           <li><span><strong>On/off switch for each site</strong><br><span class="hint">Turn AdHush off for the site you're on, in one click.</span></span></li>
           <li><span><strong>"Site not working?" button</strong><br><span class="hint">Fixes a broken page without leaving the browser.</span></span></li>
-          <li><span><strong>Block element</strong><br><span class="hint">Point at an annoying banner or box and hide it for good. Also on the right-click menu.</span></span></li>
+          <li><span><strong>Block element</strong><br><span class="hint">Point at an annoying banner or box and hide it for good. Also on the right-click menu, with an undo list in the extension.</span></span></li>
+          <li><span><strong>"This site detected AdHush"</strong><br><span class="hint">Hides AdHush from just that site.</span></span></li>
+          <li><span><strong>Site report</strong><br><span class="hint">What was blocked on the site, and which rule did it.</span></span></li>
           <li><span><strong>Pause and resume</strong><br><span class="hint">Pause protection for 30 minutes from the toolbar.</span></span></li>
         </ul>
       </div>
       <div class="card"><h2>Add it to your browser</h2>
         <div id="bx-body"><div class="hint">…</div></div>
       </div>
+      ${st.firefoxExtensionDir ? `<div class="card"><h2>Firefox (trial)</h2>
+        <p class="hint" style="margin-top:0">Firefox removes this version when it closes, because it only keeps extensions signed by Mozilla. Until it's signed, add it again after each start.</p>
+        <ol class="steps-list"><li>Open <code>about:debugging#/runtime/this-firefox</code> in Firefox.</li><li>Click <strong>Load Temporary Add-on</strong>.</li><li>Paste this path in the file window and click <strong>Open</strong>.</li></ol>
+        <div class="row" style="margin-top:8px"><code class="path" style="flex:1">${esc(st.firefoxExtensionDir)}\\manifest.json</code><button id="ff-copy">Copy path</button></div></div>` : ''}
     </div>`;
   await renderExtensionCard($('#bx-body'), st);
+  if ($('#ff-copy')) $('#ff-copy').onclick = () => copyText(`${st.firefoxExtensionDir}\\manifest.json`).then(() => toast('Path copied'));
 };
 
 views.settings = async () => {
